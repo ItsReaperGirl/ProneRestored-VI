@@ -1492,6 +1492,29 @@ constexpr WORD kPadShoulders = 0x0300; // LB, RB
 const PadButton* g_pad_button = nullptr; // [Keys] ProneController; nullptr = off
 bool g_pad_was_down = false;
 
+// B / Circle is the game's crouch, so as the prone button it has to be held; a tap is left to the game.
+constexpr WORD kPadHoldButton = 0x2000;
+constexpr DWORD kPadHoldMs = 500;
+struct PadHold {
+    DWORD since = 0;
+    bool was_prone = false; // g_prone when the button went down
+    bool done = false;      // this hold has had its one go
+};
+PadHold g_pad_hold;
+
+// True once per hold, on the tick it reaches kPadHoldMs. While prone the press itself already gets him up (it is the
+// game's crouch too); the rest of that hold must not put him down again, so a hold only counts if g_prone is still
+// what it was at the press.
+bool pad_hold_reached(bool down, bool went_down, DWORD now)
+{
+    if (went_down)
+        g_pad_hold = {now, g_prone, false};
+    if (!down || g_pad_hold.done || now - g_pad_hold.since < kPadHoldMs)
+        return false;
+    g_pad_hold.done = true;
+    return g_prone == g_pad_hold.was_prone;
+}
+
 // [Keys] ProneController: a button name (Xbox or PlayStation) or an XInput button code like 0x1000 (one bit of
 // XINPUT_GAMEPAD's wButtons).
 const PadButton* pad_button_from_setting(const char* text)
@@ -1523,9 +1546,10 @@ bool key_held()
     return false;
 }
 
-// True on the tick the prone button goes down. There is no window check: the game reads the pad even when its window
-// is not in front. Pads are read through read_pad; if it finds none, the d-pad is read through the game's own d-pad
-// actions, but not while a key is held, since the keyboard may be mapped to the same actions.
+// True on the tick the prone button goes down, or for B / Circle once it has been held long enough. There is no window
+// check: the game reads the pad even when its window is not in front. Pads are read through read_pad; if it finds
+// none, the d-pad is read through the game's own d-pad actions, but not while a key is held, since the keyboard may be
+// mapped to the same actions.
 bool pad_prone_pressed()
 {
     if (!g_pad_button) {
@@ -1551,9 +1575,11 @@ bool pad_prone_pressed()
                               g_pad_button->name, i);
             }
     }
-    const bool pressed = down && !g_pad_was_down && !shoulder;
+    const bool went_down = down && !g_pad_was_down;
     g_pad_was_down = down;
-    return pressed;
+    const bool pressed =
+        g_pad_button->bit == kPadHoldButton ? pad_hold_reached(down, went_down, GetTickCount()) : went_down;
+    return pressed && !shoulder;
 }
 
 bool ped_flag2(uint64_t native, uint64_t a, uint64_t b)
@@ -2178,6 +2204,7 @@ Prone = Z
 ; Controller button that goes prone and gets up again. It does nothing while aiming, so D-Pad Left stays the game's shoulder swap.
 ; Setting type: Xbox or PlayStation button name (A, Cross, DPadLeft, L3, ...) or XInput button code https://learn.microsoft.com/en-us/windows/win32/api/xinput/ns-xinput-xinput_gamepad, or empty for off
 ; A button the game already uses still does its own thing too, so pick one the game doesn't use on foot.
+; B / Circle is the exception: it has to be held for half a second, so a short tap stays the game's crouch.
 ; Default value: empty
 ProneController =
 
@@ -2353,7 +2380,8 @@ void load_settings()
         g_detailed_log ? "on" : "off", g_moving_speed, g_fast_speed, g_shot_delay_ms);
     log("settings: prone key %s (%s), handgun style key %s (%s)", v, g_keys[0].vk ? "ok" : "NONE, prone is off",
         w[0] ? w : "none", g_keys[1].vk ? "on" : "off, chest-down");
-    log("settings: controller prone button %s", g_pad_button ? g_pad_button->name : c[0] ? "unknown name, off" : "off");
+    log("settings: controller prone button %s%s", g_pad_button ? g_pad_button->name : c[0] ? "unknown name, off" : "off",
+        g_pad_button && g_pad_button->bit == kPadHoldButton ? " (hold)" : "");
 }
 
 } // namespace
