@@ -4,17 +4,13 @@ Go prone in GTA VI, crawl, aim, shoot and reload while lying down.
 
 The game has prone animations and prone aim data, but the devs left them unused. This mod restores them. Getting down, crawling, getting up, aiming, aiming around you, and the reloads all use the game's own animations, with some tweaks I've done to improve them. It's not perfect yet, but it's getting there.
 
-Version 0.1.0, by [ItsReaperGirl](https://github.com/ItsReaperGirl).
-
-Source, releases and issues: https://github.com/ItsReaperGirl/ProneRestored-VI
-
 **Warning:** ADS, weapons with scopes, and first-person shooting are currently broken while prone. A fix is planned, avoid them while prone until then.
 
 ## What it does
 
-- **Z** (Default Keybind) goes prone.
-- Controller binds work too. Off by default: set `ProneController = DPadLeft` in the **INI** to turn it on. While actively aiming it uses the game's shoulder swap.
-- While prone, **Z**, **Crouch**, and **Jump** gets you up. Pressing **Jump** gets you up standing.
+- Hold **Crouch** to go prone.
+- The game's own Rest (hold crouch while standing still) is not available while this is on. The Rest function will be brought back in future updates.
+- While prone, **Crouch** and **Jump** get you up. Pressing **Crouch** makes you crouch, **Jump** gets you up standing.
 - You can go prone and get up while moving too. The animation depends on how fast you're going: standing still, walking and running each have their own animation to get down, and lying still, crawling and fast crawling each have their own animation to get up.
 - Crawl with the normal movement keys.
 - Aim, shoot, and reload while prone.
@@ -22,9 +18,10 @@ Source, releases and issues: https://github.com/ItsReaperGirl/ProneRestored-VI
 
 ## Requirements
 
-- GTA VI, Xbox build **1.0.2.1**, running through **vodka** (tested with 0.8.1)
-- **VISE (0.9.1 or Latest)** installed in vodka
+- GTA VI, Xbox build **1.0.2.1**, running through **vodka** (tested with 0.9.0)
+- **VISE (0.9.8 or Latest)** installed in vodka
 
+On any other game build the mod switches itself off and says so in `ProneRestored.log`.
 Other launchers aren't tested and may crash. 
 
 ## Install
@@ -40,16 +37,13 @@ To uninstall, delete `ProneRestored.asi`, `ProneRestored.ini`, `ProneRestored.in
 
 The file explains each setting with its type and default value. If you delete it, the mod writes a fresh one with the defaults. When you update the mod, it brings your ini up to date by itself: new settings show up with their defaults, your own values are kept, and the old file is saved as `ProneRestored.ini.bak`.
 
-**[Keys]**
-- `Prone` (default `Z`): goes prone. **Z**, **Crouch**, and **Jump** gets you up. Pressing **Jump** gets you up standing.
-- `ProneController` (default empty/off): the controller button that does the same, on Xbox and PlayStation controllers. Xbox or PlayStation button name (`A`, `Cross`, `DPadLeft`, `L3`, ...) or an XInput button code like `0x1000` (see Microsoft's [XInput button list](https://learn.microsoft.com/en-us/windows/win32/api/xinput/ns-xinput-xinput_gamepad)), or empty for off. Pick a button the game doesn't already use on foot: the game's own action still happens too. For example, on **B** / **Circle** (crouch) one press would crouch and go prone at the same time, and while prone it would try to get you up twice. D-Pad Left is a safe choice. The triggers can't be used.
-
-A key can be a letter or digit (`Z`), `F1` to `F24`, `Numpad0` to `Numpad9`, `NumpadPlus`, `NumpadMinus`, `NumpadStar`, `NumpadSlash`, `NumpadDot`, or a Windows key code like `0x5A` for any other key (see Microsoft's [virtual-key code list](https://learn.microsoft.com/en-us/windows/win32/inputdev/virtual-key-codes)). Case doesn't matter.
-
-Z isn't used by vodka's default key bindings. If you've bound Z to something in vodka's `bindings.ini`, pick another key here.
+**[Controls]**
+- `HoldCrouch` (0 or 1, default 1): holding the game's crouch button or key goes prone. With 0 the mod does nothing: holding crouch rests as in the game and there is no prone.
 
 **[Experimental]**
 - `HandgunStyle` (default empty): a key that switches the prone aim style for pistols between two handed and one handed. Empty turns the switch off, and pistols always aim two handed.
+
+A key can be a letter or digit (`Z`), `F1` to `F24`, `Numpad0` to `Numpad9`, `NumpadPlus`, `NumpadMinus`, `NumpadStar`, `NumpadSlash`, `NumpadDot`, or a Windows key code like `0x5A` for any other key (see Microsoft's [virtual-key code list](https://learn.microsoft.com/en-us/windows/win32/inputdev/virtual-key-codes)). Case doesn't matter.
 
 **[Advanced]**
 - `GetDownStillSpeed`, `GetDownWalkingSpeed`, `GetDownRunningSpeed` (0.5 to 1.5, default 0.8): animation speed of getting down from standing still, walking and running. 1.0 is the game's own speed.
@@ -66,12 +60,11 @@ Values outside a setting's range are clamped to it.
 ## Known issues
 
 - ADS, weapons with scopes, and first person are currently broken while prone. A fix is planned, avoid them while prone until then.
+- Jump may sometimes stop responding. Going prone and pressing Jump to get up fixes it.
 - Every now and then aiming with a handgun may flash a different pose.
-- Some small hitches in the animations, will be worked on on future updates.
+- Some small hitches in the animations, will be worked on in future updates.
 - Getting up while crawling can still "slide" a little.
-- The body doesn't follow the slope of the ground while prone, so on hills parts of him float or sink. Update planned.
-- Typing a Z into a text box inside the game also drops you prone.
-- Pressing the prone key or button while a shop menu is open makes you go prone. Press it again to get up. Update planned.
+- The body doesn't follow the slope of the ground while prone, so on hills parts of the player float or sink. Update planned.
 - With a mouse, a quick shot without aiming is sent as a real left click once the gun is up. On a controller it's a short right-trigger press on a small virtual controller instead, so the game stays on the controller.
 
 ## Log
