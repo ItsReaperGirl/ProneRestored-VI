@@ -3,6 +3,16 @@
 All notable changes to Prone Restored are listed here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+- The body follows the slope of the ground while prone, up to about 45 degrees
+
+### Fixed
+- The player no longer slides down a slope while lying still
+- Aiming while prone no longer pushes the elbows and the belly into the ground
+- The feet no longer twist and jitter while crawling on a slope
+
 ## [0.1.3] - 2026-12-23
 
 ### Added
@@ -26,5 +36,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 - First release
 
+[Unreleased]: https://github.com/ItsReaperGirl/ProneRestored-VI/compare/v0.1.3...HEAD
 [0.1.3]: https://github.com/ItsReaperGirl/ProneRestored-VI/compare/v0.1.0...v0.1.3
 [0.1.0]: https://github.com/ItsReaperGirl/ProneRestored-VI/releases/tag/v0.1.0

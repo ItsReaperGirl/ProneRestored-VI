@@ -30,6 +30,8 @@
 #include <share.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
@@ -39,6 +41,8 @@
 #include <string>
 #include <utility>
 #include <initializer_list>
+
+#include <immintrin.h>
 
 namespace {
 
@@ -2127,6 +2131,726 @@ float speed_of(uint64_t a, uint64_t b)
     return call(kEntitySpeed, c) ? c.return_f32() : 0.0f;
 }
 
+// ---- the body on a slope: what is seen ----
+// The engine keeps a ped upright, so a prone body lies level and sticks out of a hill or sinks into it. How it is seen is
+// changed through the ped's matrix (+0x40 right, +0x50 forward, +0x60 up, +0x70 position): it is tilted onto the ground and
+// moved to the right height. The physical body stays as it is. The engine writes its own matrix there again every frame, so
+// this is done every tick, on copies: only a finished matrix is written.
+struct Matrix {
+    vise::Vec3 right{};
+    float w0 = 0.0f;
+    vise::Vec3 forward{};
+    float w1 = 0.0f;
+    vise::Vec3 up{};
+    float w2 = 0.0f;
+    float x = 0.0f, y = 0.0f, z = 0.0f; // within the map cell
+    uint32_t cells = 0;
+};
+static_assert(sizeof(Matrix) == 64);
+
+struct Seen {
+    uint8_t* ped = nullptr;
+    Matrix engine{}; // what the engine has for him
+    Matrix ours{};   // what he is seen with
+    float lift = 0.0f; // how much higher that is
+    bool held = false; // the matrix in the ped is ours, not the engine's
+    bool skipped = false; // the engine has not written its own since the last tick
+    bool fresh = true; // the first tick for this ped: there is no last one to go by
+};
+Seen g_seen;
+
+void put_matrix(uint8_t* ped, const Matrix& m) // a row at a time, so that no row is ever half written
+{
+    const auto* from = reinterpret_cast<const float*>(&m);
+    for (int row = 0; row < 4; ++row)
+        _mm_store_ps(reinterpret_cast<float*>(ped + 0x40 + row * 16), _mm_loadu_ps(from + row * 4));
+}
+
+// Where a matrix is in the world: map cells are 32 metres wide, x in the low and y in the high half of `cells`.
+vise::Vec3 world_of(const Matrix& m)
+{
+    return {m.x + 32.0f * static_cast<int16_t>(m.cells & 0xFFFF), m.y + 32.0f * static_cast<int16_t>(m.cells >> 16), m.z};
+}
+
+// What the hook further down shares with the tick. The game can place him after our tick and before he is drawn.
+struct Caught {
+    std::atomic<uint8_t*> ped{nullptr}; // set while he is to be seen differently from how the game has him
+    std::atomic<bool> held{false};      // he lies still on a slope: `ours` is where he is to be seen, wherever he is placed
+    SRWLOCK lock = SRWLOCK_INIT;        // for the rest
+    Matrix ours{};
+    vise::Vec3 tilt_up{0.0f, 0.0f, 1.0f};
+    bool tilted = false;
+    float lift = 0.0f;
+    bool late = false;   // the game had not placed him right before the last tick, so it will after it
+    long long placed_at = 0, closed_at = 0; // when he was placed last, and when the last tick was done with him
+    Matrix put{};        // what was last written into the ped by us
+    Matrix engine{};     // where the game placed him last
+    bool placed = false; // ... since the last tick, and he was put back
+};
+Caught g_caught;
+
+long long clock_now()
+{
+    LARGE_INTEGER t{};
+    QueryPerformanceCounter(&t);
+    return t.QuadPart;
+}
+
+// At the start of a tick: takes the engine's matrix out of the ped, from the hook, or from memory if it still holds ours.
+void seen_open(Seen& s, Caught& c, uint8_t* ped)
+{
+    AcquireSRWLockExclusive(&c.lock);
+    // Put back at once, the ped holds what we put there; if not, the game has placed him once more since.
+    if (std::exchange(c.placed, false) && s.ped == ped && c.ped.load() == ped && std::memcmp(ped + 0x40, &c.put, 64) == 0) {
+        s.engine = c.engine;
+        s.fresh = s.skipped = false;
+        s.held = true;
+    } else {
+        s.skipped = s.ped == ped && std::memcmp(&s.ours, &s.engine, 64) != 0 && std::memcmp(ped + 0x40, &s.ours, 64) == 0;
+        s.fresh = s.ped != ped;
+        if (s.fresh)
+            s.lift = 0.0f;
+        if (!s.skipped)
+            std::memcpy(&s.engine, ped + 0x40, 64);
+        s.ped = ped;
+        s.held = s.skipped;
+    }
+    ReleaseSRWLockExclusive(&c.lock);
+}
+
+// At the end: writes what he is to be seen with. Where that is the engine's own, the ped is only touched to take ours out.
+void seen_close(Seen& s, Caught& c, bool held, bool tilted, vise::Vec3 tilt_up)
+{
+    const bool same = std::memcmp(&s.ours, &s.engine, 64) == 0;
+    AcquireSRWLockExclusive(&c.lock);
+    s.lift = same ? 0.0f : s.ours.z - s.engine.z;
+    c.ours = c.put = s.ours;
+    c.tilt_up = tilt_up;
+    c.tilted = tilted;
+    c.lift = s.lift;
+    // In the usual order he is placed some 2 ms before the tick. Longer ago, that was the late one of the last frame.
+    const long long now = clock_now();
+    c.late = s.skipped || (now - c.placed_at) * 5 > (now - c.closed_at) * 2;
+    c.closed_at = now;
+    c.held.store(held && !same);
+    c.ped.store(same ? nullptr : s.ped);
+    if (!same || s.held)
+        put_matrix(s.ped, s.ours);
+    ReleaseSRWLockExclusive(&c.lock);
+}
+
+// The tilt: onto the ground's normal, keeping the heading. SET_ENTITY_ROTATION does not work for this: it places the ped
+// anew each time, which stops it from moving. Nor does the transform the skeleton hangs from: the hair does not follow it.
+constexpr uint64_t kGroundZAndNormal = 0x9CE61954D5D63565ull; // vec3, f32* z, 16-byte aligned vec3* normal -> bool
+constexpr float kTiltPerSecond = 6.0f; // how fast the body turns onto a new slope
+constexpr float kTiltMinUpZ = 0.70f;   // steeper than about 45 degrees is left alone
+constexpr float kSlopeGroundReach = 1.5f; // the body's position is at most this far above the ground it lies on
+
+struct Axes {
+    vise::Vec3 right{}, forward{}, up{};
+};
+
+float dot(vise::Vec3 a, vise::Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+
+vise::Vec3 normalized(vise::Vec3 v)
+{
+    const float length = std::sqrt(dot(v, v));
+    return length > 1e-6f ? vise::Vec3{v.x / length, v.y / length, v.z / length} : vise::Vec3{0.0f, 0.0f, 1.0f};
+}
+
+// The axes that lie on a slope with this normal and still face the way `forward` does seen from above, so that the
+// heading does not wander when this is done every tick.
+Axes axes_on_slope(vise::Vec3 forward, vise::Vec3 normal)
+{
+    const vise::Vec3 f = normalized({forward.x, forward.y, -(normal.x * forward.x + normal.y * forward.y) / normal.z});
+    return {{f.y * normal.z - f.z * normal.y, f.z * normal.x - f.x * normal.z, f.x * normal.y - f.y * normal.x}, f, normal};
+}
+
+vise::Vec3 g_tilt_up{0.0f, 0.0f, 1.0f}; // the up axis the body is at
+bool g_tilted = false;
+
+void write_tilt(Matrix& to, const Axes& m)
+{
+    to.right = m.right;
+    to.forward = m.forward;
+    to.up = m.up;
+}
+
+// When the player is gone or a tick could not be finished. Nothing is written: the ped may not be there any more, and if it
+// is, the engine is about to write its own matrix.
+void seen_forget(Seen& s, Caught& c)
+{
+    AcquireSRWLockExclusive(&c.lock);
+    c.ped.store(nullptr);
+    c.held.store(false);
+    c.placed = false;
+    ReleaseSRWLockExclusive(&c.lock);
+    s = Seen{};
+}
+
+// The game has just placed him at `now` (`warp`: set down somewhere else). `now` is what the game asked for, not what is in
+// the ped: our tick may have written there in the meantime. While he lies still on a slope he is put back at once. Otherwise
+// only if the game is late; if not, the tick is about to see to it, and a tilt that is always there gets in the way of
+// moving. With the lock held.
+constexpr float kPlacedNearby = 0.5f; // metres; further away he is not where he was any more
+void caught_placing(Caught& c, uint8_t* ped, const Matrix& now, bool warp)
+{
+    if (c.ped.load() != ped)
+        return;
+    const vise::Vec3 was = world_of(c.ours), is = world_of(now), d{is.x - was.x, is.y - was.y, is.z - was.z};
+    if (warp || dot(d, d) > kPlacedNearby * kPlacedNearby) {
+        c.ped.store(nullptr);
+        c.held.store(false);
+        c.placed = false;
+        return;
+    }
+    const bool held = c.held.load();
+    if (!held && !c.late) {
+        c.placed = false;
+        return;
+    }
+    Matrix seen = held ? c.ours : now;
+    if (std::memcmp(&now, &c.put, 64) != 0) { // else it was given back what he is seen with
+        c.engine = now;
+        c.placed = true;
+        if (c.tilted)
+            write_tilt(seen, axes_on_slope(now.forward, c.tilt_up)); // he may have turned
+        if (!held)
+            seen.z = now.z + c.lift;
+    } else
+        seen = c.put;
+    put_matrix(ped, seen);
+    c.put = seen;
+}
+
+// +0x506E300 (ped, matrix, bool, bool, bool warp), the ped's virtual +0x170, is how he is placed: every frame by +0x236800,
+// which takes it from the physics, and by everything else. That comes some 2 ms before our tick. Only when a weapon is
+// passed on the weapon wheel it often comes some 8 ms after it: he was then seen for a frame as the game has him, level and
+// at another height, and the camera jumped with him.
+constexpr uint64_t kPlacePedRva = 0x506E300;
+constexpr uint8_t kPlacePedCode[] = {0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x44, 0x8A, 0xB4, 0x24, 0x80, 0x00, 0x00, 0x00};
+using PlacePed = void(uint8_t* ped, const void* matrix, uint32_t a, uint32_t b, uint8_t warp);
+PlacePed* g_place_ped = nullptr;
+vise_handle_t g_place_hook{};
+std::atomic<int> g_placing{0}; // he is being placed right now
+
+void place_ped_hook(uint8_t* ped, const void* matrix, uint32_t a, uint32_t b, uint8_t warp)
+{
+    if (ped != g_caught.ped.load(std::memory_order_acquire)) {
+        g_place_ped(ped, matrix, a, b, warp);
+        return;
+    }
+    Matrix now;
+    std::memcpy(&now, matrix, 64);
+    ++g_placing;
+    g_place_ped(ped, matrix, a, b, warp);
+    const long long at = clock_now();
+    AcquireSRWLockExclusive(&g_caught.lock);
+    g_caught.placed_at = at;
+    caught_placing(g_caught, ped, now, warp != 0);
+    ReleaseSRWLockExclusive(&g_caught.lock);
+    --g_placing;
+}
+
+// Another thread may be at it: his matrix is not read half written.
+void wait_until_placed()
+{
+    for (int i = 0; i < 5000 && g_placing.load(); ++i)
+        _mm_pause();
+}
+
+void hook_place_ped()
+{
+    const auto s = g_host.register_hook<PlacePed>(kPlacePedRva, &place_ped_hook, &g_place_ped, &g_place_hook, kPlacePedCode);
+    if (s == VISE_OK)
+        log("slope: hook in place at +0x%llX (only active while the player is prone)", static_cast<unsigned long long>(kPlacePedRva));
+    else
+        log("slope: the hook was refused (%d); on a slope the player may flash level while the weapon wheel is open", static_cast<int>(s));
+}
+
+// The engine has just put him upright. What he was seen with a tick ago is nearly right until the new one is worked out.
+void seen_at_once(Seen& s, Caught& c, bool pinned)
+{
+    if (s.held || s.fresh || (!g_tilted && s.lift == 0.0f))
+        return;
+    Matrix m = s.engine;
+    if (g_tilted)
+        write_tilt(m, axes_on_slope(s.engine.forward, g_tilt_up));
+    if (pinned)
+        m.x = s.ours.x, m.y = s.ours.y, m.z = s.ours.z, m.cells = s.ours.cells;
+    else
+        m.z += s.lift;
+    AcquireSRWLockExclusive(&c.lock);
+    put_matrix(s.ped, m);
+    c.put = m;
+    ReleaseSRWLockExclusive(&c.lock);
+    s.held = true;
+}
+
+bool ground_under(vise::Vec3 at, float& z, float* normal) // normal: 16-byte aligned, 4 floats
+{
+    vise::NativeCall c{};
+    c.push_vec3({at.x, at.y, at.z + 0.5f});
+    c.push_u64(reinterpret_cast<uint64_t>(&z));
+    c.push_u64(reinterpret_cast<uint64_t>(normal));
+    return call(kGroundZAndNormal, c) && c.return_bool();
+}
+
+void step_slope_tilt()
+{
+    static DWORD last = 0;
+    const DWORD now = GetTickCount();
+    const float dt = std::min<DWORD>(now - last, 100) / 1000.0f;
+    last = now;
+    if ((!g_prone && !g_tilted) || !g_seen.ped)
+        return;
+    vise::Vec3 up{0.0f, 0.0f, 1.0f};
+    if (g_prone && !g_job.on) {
+        const vise::Vec3 at = world_of(g_seen.engine);
+        float ground = 0.0f;
+        alignas(16) float normal[4] = {};
+        if (ground_under(at, ground, normal) && normal[2] >= kTiltMinUpZ && at.z - ground < kSlopeGroundReach)
+            up = normalized({normal[0], normal[1], normal[2]});
+    }
+    const float step = std::min(1.0f, dt * kTiltPerSecond);
+    g_tilt_up = normalized({g_tilt_up.x + (up.x - g_tilt_up.x) * step, g_tilt_up.y + (up.y - g_tilt_up.y) * step,
+                            g_tilt_up.z + (up.z - g_tilt_up.z) * step});
+    const bool level = g_tilt_up.z > 0.9998f; // about 1 degree
+    if (level && !g_prone)
+        g_tilt_up = {0.0f, 0.0f, 1.0f};
+    if (g_tilted || !level)
+        write_tilt(g_seen.ours, axes_on_slope(g_seen.engine.forward, g_tilt_up));
+    g_tilted = !level;
+}
+
+// ---- lying still on a slope ----
+// Nothing holds a prone body on a slope, so it slides down. Three things are done about it while the player lies still on
+// sloped ground. The slide is taken out of its velocity every tick. Once it has settled it is pinned: it has no gravity,
+// and it is seen in one place. And if the physical body still slips away under that, it is put back. None of this locks
+// it: it can turn, and an explosion throws it. Flat ground is left alone: a car or a boat under it may be moving.
+constexpr uint64_t kEntityVelocity = 0x27306B56B7FA2D4Eull;    // ent(2), i32 bone (-1 = root) -> vec3
+constexpr uint64_t kSetEntityVelocity = 0x91692E90E3664484ull; // ent(2), vec3
+constexpr float kSlopeNormalZ = 0.996f;     // steeper than about 5 degrees
+constexpr float kSlideMaxSpeed = 1.5f;      // anything faster is not a slide (an explosion, a car)
+constexpr DWORD kStillBeforeHoldMs = 250;   // after the stick is let go, the crawl may come to its own stop
+
+bool should_hold_on_slope(float normal_z, float above_ground, float speed, DWORD still_ms)
+{
+    return still_ms >= kStillBeforeHoldMs && normal_z > 0.0f && normal_z < kSlopeNormalZ && above_ground > -0.5f &&
+           above_ground < kSlopeGroundReach && speed < kSlideMaxSpeed;
+}
+
+// Stopping the body alone is not enough: gravity still moves it a little between two ticks, and facing downhill that
+// adds up to a few centimetres a second. So the spot where it came to rest is kept, and it is led back there along the
+// slope. When it moves faster than a creep (it turns, or a shot throws it) the spot moves along.
+constexpr float kCreepMaxSpeed = 0.3f; // a tilted body creeps at up to about 0.2; turning starts at about 0.45
+constexpr float kCreepReturnRate = 4.0f;  // per second
+constexpr float kCreepReturnSpeed = 0.3f; // m/s at most
+
+vise::Vec3 velocity_back_to_rest(vise::Vec3& rest, vise::Vec3 at, vise::Vec3 velocity, const float* normal)
+{
+    if (velocity.x * velocity.x + velocity.y * velocity.y > kCreepMaxSpeed * kCreepMaxSpeed) {
+        rest = at;
+        return {0.0f, 0.0f, 0.0f};
+    }
+    float x = (rest.x - at.x) * kCreepReturnRate, y = (rest.y - at.y) * kCreepReturnRate;
+    const float speed = std::sqrt(x * x + y * y);
+    if (speed > kCreepReturnSpeed)
+        x *= kCreepReturnSpeed / speed, y *= kCreepReturnSpeed / speed;
+    return {x, y, -(normal[0] * x + normal[1] * y) / normal[2]};
+}
+
+// That is still not enough facing up or down the slope: the engine stands the ped upright every frame and drops it a
+// little, and once it is tilted again it is pushed out of the ground, downhill. So it is pinned.
+// The height seen is taken from the ground: on a slope the physical body is held up to 10 cm above it.
+constexpr uint64_t kSetEntityCoordsNoOffset = 0x53E25C7ADC65CCAEull; // ent(2), vec3, bool, bool, bool, f32
+constexpr float kLyingHeight = 0.95f;     // from the ground to the ped's position when it lies on flat ground
+constexpr float kHeightEase = 0.15f;      // share of a height change taken over per tick
+constexpr float kMaxHeightOffset = 0.3f;
+constexpr float kMaxSlip = 0.10f;         // metres the physical body may slip before it is put back
+constexpr DWORD kStillBeforePinMs = 400;
+constexpr float kSettledTilt = 0.9995f;   // cosine between the body's up and the slope's normal, about 2 degrees
+constexpr float kThrownSpeed = 1.0f;      // m/s; faster than this something threw it, so it is let go
+bool g_pinned = false;
+
+// What drags the physical body down is gravity, so the player has none while pinned. Putting it back alone made the
+// engine take it for moving again and again, which restarted its animation.
+constexpr uint64_t kSetPedGravity = 0x495269F5600BB849ull; // ped(2), bool
+bool g_no_gravity = false;
+uint64_t g_no_gravity_a = 0, g_no_gravity_b = 0;
+
+void set_gravity(uint64_t a, uint64_t b, bool on)
+{
+    vise::NativeCall c{};
+    c.push_u64(a);
+    c.push_u64(b);
+    c.push_bool(on);
+    call(kSetPedGravity, c);
+}
+
+void gravity_off(uint64_t a, uint64_t b)
+{
+    if (g_no_gravity)
+        return;
+    set_gravity(a, b, false);
+    g_no_gravity = true;
+    g_no_gravity_a = a;
+    g_no_gravity_b = b;
+}
+
+void gravity_back()
+{
+    if (!g_no_gravity)
+        return;
+    set_gravity(g_no_gravity_a, g_no_gravity_b, true);
+    g_no_gravity = false;
+}
+
+enum class Pin { kKeep, kMoveAlong, kLetGo };
+
+// What to do with a pinned body that has this horizontal speed: a slow creep is undone, a turn moves the spot along.
+Pin pin_action(float horizontal_speed)
+{
+    return horizontal_speed > kThrownSpeed ? Pin::kLetGo : horizontal_speed > kCreepMaxSpeed ? Pin::kMoveAlong : Pin::kKeep;
+}
+
+// How far the body has to be moved up or down to lie on a slope of this steepness.
+float height_offset(float above_ground, float normal_z)
+{
+    if (normal_z >= kSlopeNormalZ || normal_z < kTiltMinUpZ)
+        return 0.0f;
+    return std::clamp(kLyingHeight / normal_z - above_ground, -kMaxHeightOffset, kMaxHeightOffset);
+}
+
+// After an explosion nearby or any damage the body is not held for a while.
+constexpr uint64_t kIsExplosionInSphere = 0x27D3446F29D227B9ull; // i32 type (-1 = any), vec3, f32 radius -> bool
+constexpr uint64_t kGetEntityHealth = 0x158C3F087DC97878ull;     // ent(2) -> i32
+constexpr float kExplosionReach = 15.0f; // metres
+constexpr DWORD kLetGoMs = 2000;
+
+bool just_hit(uint64_t a, uint64_t b, vise::Vec3 at)
+{
+    static int health = 0;
+    static uint64_t whose = 0;
+    static DWORD hit_at = 0;
+    const DWORD now = GetTickCount();
+    vise::NativeCall e{};
+    e.push_i32(-1);
+    e.push_vec3(at);
+    e.push_f32(kExplosionReach);
+    const bool explosion = call(kIsExplosionInSphere, e) && e.return_bool();
+    vise::NativeCall h{};
+    h.push_u64(a);
+    h.push_u64(b);
+    const int health_now = call(kGetEntityHealth, h) ? h.return_i32() : health;
+    const bool hurt = whose == a && health_now < health;
+    health = health_now;
+    whose = a;
+    if (explosion || hurt)
+        hit_at = now ? now : 1;
+    if (hit_at && now - hit_at >= kLetGoMs)
+        hit_at = 0;
+    return hit_at != 0;
+}
+
+float g_raise = 0.0f; // how much higher he is seen because of an aim pose, see step_aim_raise
+
+struct Lying { // how he lies this tick, without the raise
+    bool known = false;
+    float height = 0.0f; // of his position straight above the ground
+    vise::Vec3 normal{0.0f, 0.0f, 1.0f};
+};
+Lying g_lying;
+
+void hold_on_slope(uint64_t a, uint64_t b)
+{
+    static vise::Vec3 rest{}, body_at{}; // where the slide is led back to; where the physical body belongs while pinned
+    static Matrix pin{};                 // where he is seen while pinned
+    static float offset = 0.0f;          // what the height seen differs from the physical one now
+    static float pin_z = 0.0f;           // the height seen while pinned eases to pin.z from here
+    static bool put_back = false;        // the physical body was put back last tick: its speed says nothing now
+    static bool was_held = false;
+    static DWORD still_since = 0;
+    static const uint8_t* whose = nullptr;
+    g_lying.known = false;
+    const bool was_pinned = std::exchange(g_pinned, false); // set again below if it still holds
+    const DWORD now = GetTickCount();
+    const uint8_t* ped = g_seen.ped;
+    const auto level_out = [&] { // no slope to lie on: ease back to the physical height
+        offset = std::fabs(offset) < 0.002f ? 0.0f : offset * (1.0f - kHeightEase);
+        g_seen.ours.z = g_seen.engine.z + offset + g_raise;
+    };
+    if (!ped) {
+        offset = g_raise = 0.0f;
+        return;
+    }
+    if (!g_prone || g_job.on) {
+        still_since = 0;
+        was_held = false;
+        level_out();
+        return;
+    }
+    vise::NativeCall v{};
+    v.push_u64(a);
+    v.push_u64(b);
+    v.push_i32(-1);
+    if (!call(kEntityVelocity, v))
+        return;
+    const vise::Vec3 at = world_of(g_seen.engine), velocity = v.return_vec3();
+    if (just_hit(a, b, at) || move_input_held())
+        still_since = 0;
+    else if (!still_since)
+        still_since = now ? now : 1;
+    float ground = 0.0f;
+    alignas(16) float normal[4] = {};
+    if (!ground_under(at, ground, normal)) {
+        level_out();
+        return;
+    }
+    const float speed = std::sqrt(dot(velocity, velocity));
+    const float level_speed = std::sqrt(velocity.x * velocity.x + velocity.y * velocity.y);
+    const bool hold = still_since && should_hold_on_slope(normal[2], at.z - ground, speed, now - still_since);
+    if (hold && !was_held)
+        rest = at;
+    was_held = hold;
+    const float tilt_match = dot(g_tilt_up, {normal[0], normal[1], normal[2]});
+    const float want_offset = height_offset(at.z - ground, normal[2]);
+    float slip = 0.0f; // how far the physical body is from its place
+    if (hold && was_pinned && whose == ped) {
+        const Pin action = std::exchange(put_back, false) ? Pin::kKeep : pin_action(level_speed);
+        slip = std::sqrt((at.x - body_at.x) * (at.x - body_at.x) + (at.y - body_at.y) * (at.y - body_at.y));
+        g_pinned = action != Pin::kLetGo;
+        if (action == Pin::kMoveAlong) {
+            pin = g_seen.engine;
+            pin.z += want_offset;
+            body_at = at;
+            slip = 0.0f;
+        }
+        if (action == Pin::kLetGo) {
+            still_since = 0; // thrown: leave it alone until it lies still again
+            log_event("slope: the player was moved at %.2f m/s, no longer held", level_speed);
+        }
+    } else if (hold && now - still_since >= kStillBeforePinMs && level_speed < kCreepMaxSpeed && tilt_match >= kSettledTilt) {
+        g_pinned = true;
+        whose = ped;
+        pin = g_seen.engine;
+        pin.z += want_offset;
+        pin_z = g_seen.engine.z + offset;
+        body_at = at;
+        put_back = false;
+        game_stance(a, b, 2, kProneIdle, 0.2f); // it lies still now, whatever the slide had started
+        log_event("slope: the player lies still, held in place");
+    }
+    vise::Vec3 set{};
+    if (g_pinned) {
+        if (slip > kMaxSlip) {
+            vise::NativeCall m{};
+            m.push_u64(a);
+            m.push_u64(b);
+            m.push_vec3(body_at);
+            m.push_bool(false);
+            m.push_bool(false);
+            m.push_bool(false);
+            m.push_f32(0.0f);
+            call(kSetEntityCoordsNoOffset, m);
+            put_back = true;
+        }
+        pin_z += (pin.z - pin_z) * kHeightEase;
+        g_seen.ours.x = pin.x, g_seen.ours.y = pin.y, g_seen.ours.z = pin_z + g_raise, g_seen.ours.cells = pin.cells;
+        offset = std::clamp(pin_z - g_seen.engine.z, -kMaxHeightOffset, kMaxHeightOffset); // carried on from here when let go
+        cap_player_speed(a, b, 0.0f);
+        gravity_off(a, b);
+    } else {
+        if (hold && still_since)
+            set = velocity_back_to_rest(rest, at, velocity, normal);
+        offset += (want_offset - offset) * kHeightEase;
+        g_seen.ours.z = g_seen.engine.z + offset + g_raise;
+    }
+    g_lying = {normal[2] >= kTiltMinUpZ, at.z - ground + offset, {normal[0], normal[1], normal[2]}};
+    if (g_pinned || (hold && still_since)) {
+        vise::NativeCall s{};
+        s.push_u64(a);
+        s.push_u64(b);
+        s.push_vec3(set);
+        call(kSetEntityVelocity, s);
+    }
+}
+
+void step_prone_slope(uint64_t a, uint64_t b)
+{
+    static bool first = true;
+    if (std::exchange(first, false)) // an earlier copy of the mod may have left it off
+        set_gravity(a, b, true);
+    if (g_no_gravity && (g_no_gravity_a != a || g_no_gravity_b != b))
+        gravity_back();
+    hold_on_slope(a, b);
+    if (!g_pinned)
+        gravity_back();
+}
+
+// ---- the aim poses sink ----
+// The prone aim poses, long guns most of all, put the elbows and the belly into the ground, also without a slope. So
+// while he aims he is seen higher, until the lowest of these bones is out of it. Their places in his pose are read, so
+// it is right for every weapon and direction. All of this runs only while he aims or is still coming down from it, and
+// after what he is seen with is written.
+constexpr uint64_t kBoneIndexByName = 0x3893EDB145357016ull; // ent(2), u32 joaat of the name -> i32
+constexpr uint64_t kLastDrawnBone = 0x7F9A6E15A1DEBEEDull;   // ent(2), i32 index -> vec3, from the ped's own position and axes
+constexpr float kPoseReach = 3.0f; // metres; a bone further from him than this is not one
+constexpr float kMaxRaise = 0.30f;
+
+// How high each bone is when it lies on the ground: measured in the game's own lying pose, which looks right (elbows 0,
+// hands -5, knees 4, pelvis and chest 10 cm), less about 2 cm where the body is soft.
+struct LowBone {
+    const char* name;
+    float resting; // metres
+    int index;
+};
+LowBone g_low_bones[] = {{"SKEL_L_Forearm", 0.0f, -1}, {"SKEL_R_Forearm", 0.0f, -1}, {"SKEL_L_Hand", -0.05f, -1},
+                         {"SKEL_R_Hand", -0.05f, -1},  {"SKEL_L_Calf", 0.02f, -1},   {"SKEL_R_Calf", 0.02f, -1},
+                         {"SKEL_Pelvis", 0.08f, -1},   {"SKEL_Spine3", 0.08f, -1},   {"SKEL_Head", 0.08f, -1}};
+
+// Eases the raise to what a body needs whose lowest point is `depth` metres under the ground. Only aiming raises him,
+// and he is let down no faster than the pose allows: passing weapons on the wheel drops the aim for a moment each time.
+float next_raise(float raise, float depth, bool aiming)
+{
+    float want = std::clamp(depth, 0.0f, kMaxRaise);
+    if (!aiming)
+        want = std::min(want, raise);
+    raise += (want - raise) * kHeightEase;
+    return want == 0.0f && raise < 0.002f ? 0.0f : raise;
+}
+
+// How far a bone at `in_pose` (right, forward, up from him) is over the ground, when he lies with these axes and his
+// position is `height` metres straight above a ground with this normal.
+float bone_over_ground(vise::Vec3 in_pose, const Axes& m, float height, vise::Vec3 normal)
+{
+    return height * normal.z + in_pose.x * dot(m.right, normal) + in_pose.y * dot(m.forward, normal) + in_pose.z * dot(m.up, normal);
+}
+
+// How far down the lowest bone is without the raise; -10 if none can be read. The hands only count while aiming: drawing
+// a weapon swings them deep under the ground for a moment.
+float lowest_bone(uint64_t a, uint64_t b, const Axes& m, const Lying& lying, bool hands)
+{
+    static uint64_t whose = 0;
+    if (whose != a) {
+        whose = a;
+        for (LowBone& bone : g_low_bones) {
+            vise::NativeCall n{};
+            n.push_u64(a);
+            n.push_u64(b);
+            n.push_u32(joaat(bone.name));
+            bone.index = call(kBoneIndexByName, n) ? n.return_i32() : -1;
+        }
+    }
+    float depth = -10.0f;
+    int i = -1;
+    for (const LowBone& bone : g_low_bones) {
+        ++i;
+        if (bone.index < 0 || (!hands && (i == 2 || i == 3)))
+            continue;
+        vise::NativeCall c{};
+        c.push_u64(a);
+        c.push_u64(b);
+        c.push_i32(bone.index);
+        if (!call(kLastDrawnBone, c))
+            continue;
+        const vise::Vec3 at = c.return_vec3();
+        const float away = dot(at, at);
+        if (away == 0.0f || away > kPoseReach * kPoseReach)
+            continue; // nothing drawn
+        depth = std::max(depth, bone.resting - bone_over_ground(at, m, lying.height, lying.normal));
+    }
+    return depth;
+}
+
+void step_aim_raise(uint64_t a, uint64_t b)
+{
+    const bool aiming = g_prone && !g_job.on &&
+                        (control(kIsControlPressed, kInputAim) || weapon_state(aim_request(player_motion_object(a, b))) == 0xB01E2F36);
+    if (!aiming && g_raise == 0.0f)
+        return;
+    float depth = 0.0f;
+    if (g_lying.known)
+        depth = lowest_bone(a, b, axes_on_slope(g_seen.engine.forward, g_tilt_up), g_lying, aiming) / g_lying.normal.z;
+    g_raise = next_raise(g_raise, depth, aiming); // seen from the next tick on
+}
+
+// ---- the feet ----
+// The engine's leg IK sets the feet on the ground as if he stood on them, so on a slope they tilt and jitter while
+// prone. It also pulls the body down until the legs reach the ground, which would undo the raise of the aim poses. So it is
+// off while prone, and the mode the ped had is put back afterwards. The mode is the low two bits at +0x648 of the component
+// +0x531DDB0 returns (the one SET_PED_LEG_IK_MODE writes): 0 off, 1 partial, 2 full, 3 melee.
+constexpr uint64_t kSetPedLegIkMode = 0x900601423C690A47ull; // ped(2), i32 mode
+constexpr uint64_t kIkComponentRva = 0x531DDB0;
+constexpr uint8_t kIkComponentCode[] = {0x48, 0x83, 0xEC, 0x28, 0xE8, 0x87, 0x1C, 0xA8, 0xFF, 0x48, 0x85, 0xC0, 0x74, 0x56};
+constexpr int kLegIkOff = 0, kLegIkFull = 2;
+
+int leg_ik_mode(const uint8_t* ped) // -1 = not known
+{
+    const auto* code = reinterpret_cast<const void*>(g_game + kIkComponentRva);
+    if (std::memcmp(code, kIkComponentCode, sizeof kIkComponentCode) != 0)
+        return -1;
+    using Component = uint8_t*(__fastcall*)(uint32_t handle);
+    const uint8_t* ik = reinterpret_cast<Component>(g_game + kIkComponentRva)(*reinterpret_cast<const uint32_t*>(ped + 0x9C));
+    return ik && !IsBadReadPtr(ik + 0x648, 4) ? static_cast<int>(*reinterpret_cast<const uint32_t*>(ik + 0x648) & 3) : -1;
+}
+
+void set_leg_ik_mode(uint64_t a, uint64_t b, int mode)
+{
+    vise::NativeCall c{};
+    c.push_u64(a);
+    c.push_u64(b);
+    c.push_i32(mode);
+    call(kSetPedLegIkMode, c);
+}
+
+void step_prone_legs(uint64_t a, uint64_t b)
+{
+    static bool off = false;
+    static uint64_t whose_a = 0, whose_b = 0;
+    static int before = kLegIkFull;
+    const bool want_off = g_prone && !g_job.on;
+    if (off && (!want_off || whose_a != a || whose_b != b)) { // up again, or the player is now someone else
+        set_leg_ik_mode(whose_a, whose_b, before);
+        off = false;
+    }
+    if (!want_off)
+        return;
+    const uint8_t* ped = player_ped_pointer(a, b);
+    const int mode = ped ? leg_ik_mode(ped) : -1;
+    if (mode < 0)
+        return;
+    if (!off) {
+        off = true;
+        whose_a = a;
+        whose_b = b;
+        before = mode == kLegIkOff ? kLegIkFull : mode; // off already: left so by an earlier copy of the mod
+    }
+    if (mode != kLegIkOff)
+        set_leg_ik_mode(a, b, kLegIkOff);
+}
+
+// ---- the body on a slope: around the steps of a tick ----
+void seen_begin() // after this the steps change g_seen.ours
+{
+    uint64_t a = 0, b = 0;
+    uint8_t* ped = player_ped(a, b) ? player_ped_pointer(a, b) : nullptr;
+    if (!ped || IsBadReadPtr(ped + 0x40, sizeof(Matrix))) {
+        seen_forget(g_seen, g_caught);
+        return;
+    }
+    wait_until_placed();
+    seen_open(g_seen, g_caught, ped);
+    seen_at_once(g_seen, g_caught, g_pinned);
+    g_seen.ours = g_seen.engine;
+}
+
+void seen_end()
+{
+    if (g_seen.ped)
+        seen_close(g_seen, g_caught, g_pinned && g_tilted, g_tilted, g_tilt_up);
+}
+
 bool can_go_prone(uint64_t a, uint64_t b)
 {
     vise::NativeCall v{};
@@ -2263,6 +2987,7 @@ void VISE_CALL on_tick(void*, double)
                 log_event("load: the player already lies prone, carrying on from there");
             }
         }
+        seen_begin();
         step_controls();
         step_job();
         if (uint64_t a = 0, b = 0; player_ped(a, b)) {
@@ -2272,8 +2997,18 @@ void VISE_CALL on_tick(void*, double)
             step_prone_settle(a, b);
             step_prone_fire_aims(a, b);
             step_prone_guard(a, b);
+            step_prone_slope(a, b);
+            step_slope_tilt();
+            seen_end();
+            step_aim_raise(a, b);
+            step_prone_legs(a, b);
+        } else {
+            gravity_back(); // a loading screen or a switch
+            seen_forget(g_seen, g_caught);
         }
     } catch (...) {
+        gravity_back();
+        seen_forget(g_seen, g_caught);
         if (g_mouse_held_by_us)
             mouse_button(false);
         if (g_virtual_trigger_down)
@@ -2547,6 +3282,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
             return VISE_OK;
         }
         hook_set_stance();
+        hook_place_ped();
         log("Prone Restored 0.1.3 loaded");
         load_settings();
         if (g_hold_crouch)
@@ -2566,6 +3302,7 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
     if (g_mouse_held_by_us)
         mouse_button(false);
     detach_virtual_pad();
+    g_caught.ped.store(nullptr); // the host takes the placing hook out by itself
     unhook_tree_probe();
     unhook_prone_aim_refusal();
     unhook_set_stance();
