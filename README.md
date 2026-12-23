@@ -9,7 +9,7 @@ The game has prone animations and prone aim data, but the devs left them unused.
 ## What it does
 
 - Hold **Crouch** to go prone.
-- The game's own Rest (hold crouch while standing still) is not available while this is on. The Rest function will be brought back in future updates.
+- To use the game's own Rest, stand still, tap **Crouch** and then hold it. The prompt says REST instead of PRONE. Where the game doesn't allow resting (on a car, for example), it goes prone instead.
 - While prone, **Crouch** and **Jump** get you up. Pressing **Crouch** makes you crouch, **Jump** gets you up standing.
 - You can go prone and get up while moving too. The animation depends on how fast you're going: standing still, walking and running each have their own animation to get down, and lying still, crawling and fast crawling each have their own animation to get up.
 - Crawl with the normal movement keys.
@@ -38,7 +38,7 @@ To uninstall, delete `ProneRestored.asi`, `ProneRestored.ini`, `ProneRestored.in
 The file explains each setting with its type and default value. If you delete it, the mod writes a fresh one with the defaults. When you update the mod, it brings your ini up to date by itself: new settings show up with their defaults, your own values are kept, and the old file is saved as `ProneRestored.ini.bak`.
 
 **[Controls]**
-- `HoldCrouch` (0 or 1, default 1): holding the game's crouch button or key goes prone. With 0 the mod does nothing: holding crouch rests as in the game and there is no prone.
+- `HoldCrouch` (0 or 1, default 1): holding the game's crouch button or key goes prone, tapping it and then holding it rests. With 0 the mod does nothing: holding crouch rests as in the game and there is no prone.
 
 **[Experimental]**
 - `HandgunStyle` (default empty): a key that switches the prone aim style for pistols between two handed and one handed. Empty turns the switch off, and pistols always aim two handed.
@@ -51,6 +51,7 @@ A key can be a letter or digit (`Z`), `F1` to `F24`, `Numpad0` to `Numpad9`, `Nu
 - `WalkTransitionAbove` (m/s, default 0.4): above this speed, getting down plays the walking animation instead of the standing one.
 - `RunTransitionAbove` (m/s, default 3.0): above this speed, getting down plays the running animation.
 - `ShotDelay` (ms, 0 to 1000, default 150): when you fire without aiming while prone, how long to wait after the gun is up before the shot. Lower fires sooner, but may show a standing pose for a moment.
+- `RestCrouchDelay` (ms, 0 to 400, default 150): when you tap crouch while standing still, how long to wait for a second press before crouching, so that tap and hold rests without crouching first. There is no delay while moving, or where the game doesn't allow resting. With 0 crouch is never delayed, and tap and hold crouches before resting.
 
 Values outside a setting's range are clamped to it.
 

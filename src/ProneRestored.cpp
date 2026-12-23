@@ -8,7 +8,7 @@
 // implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License
 // (LICENSE) for more details.
 //
-// What it does: holding crouch goes prone, it replaces the rest function; while
+// What it does: holding crouch goes prone; tapping crouch and then holding it is the game's own rest; while
 // prone, pressing crouch makes you get up and crouch, pressing jump gets you up standing. Getting down and up uses the engine's own prone transition clips and works even when walking/running/sprinting. Aiming in prone is the
 // engine's own aim: three refusals in its weapon code are patched out, and its aim tree (which has no prone branch) is
 // answered with aim definitions built from the engine's own prone poses and sweeps. Reloads keep the side they start
@@ -586,16 +586,21 @@ constexpr char kHoldTag[8] = {'P', 'R', 'N', 'H', 'O', 'L', 'D', '1'};
 
 struct HoldCave {
     volatile uint8_t on;           // +0x00 1 = refuse other stances for obj
-    uint8_t pad[7];
+    volatile uint8_t crouch_only;  // +0x01 1 = refuse only crouch (it waits for a second press, see step_rest)
+    uint8_t pad[6];
     volatile uint64_t obj;         // +0x08 the player's motion object
     volatile uint64_t last_return; // +0x10 where the last refused request came from
     volatile uint32_t last_stance; // +0x18 the stance it asked for
     volatile uint32_t refused;     // +0x1C how many were refused
     char tag[8];                   // +0x20
-    uint8_t code[0x80];            // +0x28
+    volatile uint32_t last_r8;     // +0x28 its other two arguments
+    volatile uint32_t last_r9;     // +0x2C
+    uint8_t code[0xA0];            // +0x30
 };
+constexpr int kHoldOriginalAt = 0x70; // in code: the game's own function, past our hook
 HoldCave* g_hold = nullptr;
 uint8_t g_hold_jump[8] = {}; // what we wrote at kSetStanceRva
+bool g_crouch_waits = false; // a first tap's crouch is held back, see step_rest
 bool g_gate_on = false; // the prone aim refusals are patched out
 constexpr uint32_t kInputAim = 0xF84FA74F;
 
@@ -605,8 +610,8 @@ bool game_stance(uint64_t a, uint64_t b, uint32_t stance, uint32_t state, float 
 // ---- hold crouch: prone where the game would rest ----
 // Holding crouch normally makes you rest. The game handles that with a prompt (8C955209), and when the hold
 // finishes it runs one small function (+0x36FC360, entry 63 of the table at +0x64CA9D0) that tells the game to
-// start resting. With HoldCrouch on we swap that function for our own, so the game never rests and step_controls
-// goes prone instead. The game still decides when the prompt shows up.
+// start resting. With HoldCrouch on we swap that function for our own: a plain hold goes prone in step_controls
+// instead, and a tap and then a hold (see step_rest) still goes on to the game's function and rests. The game still decides when the prompt shows up.
 constexpr uint64_t kRestPromptTableRva = 0x64CA9D0;
 constexpr int kRestPromptFiredEntry = 63;
 constexpr uint64_t kRestPromptFiredRva = 0x36FC360;
@@ -642,15 +647,78 @@ constexpr uint64_t kPlayerStateRva = 0xA94542C;
 constexpr uint8_t kPlayerStateRunning = 5;
 
 struct RestPromptCave {
-    volatile uint8_t held;  // +0x00 1 = the hold completed, not yet acted on
+    volatile uint8_t held;  // +0x00 1 = the hold completed, not yet acted on; 2 = it completed as a rest
     volatile uint8_t allow; // +0x01 1 = answer the three checks with yes (set every tick)
-    uint8_t pad[14];
-    uint8_t code[16];
+    volatile uint8_t rest;  // +0x02 1 = this hold is the game's own rest (set every tick)
+    volatile uint8_t keep;  // +0x03 0 = answer the three checks with no, so the game drops its prompt
+    uint8_t pad[12];
+    uint8_t code[32];
     uint8_t check_code[kRestCheckCount][32];
     uint8_t state_code[32];
 };
 RestPromptCave* g_rest_prompt = nullptr;
 bool g_hold_crouch = true; // [Controls] HoldCrouch
+
+// Rest is a tap of crouch and then a hold: the second press, soon after a short first one, is the game's own rest.
+constexpr DWORD kRestTapMs = 300; // the first press is a tap up to this long
+constexpr DWORD kRestGapMs = 400; // and the second has to follow its release within this
+DWORD g_crouch_wait_ms = 150;       // [Advanced] RestCrouchDelay: a tap's crouch waits this long for the second press; 0 = no wait
+struct RestTap {
+    DWORD down_at = 0, up_at = 0;
+    bool was_down = false;
+    bool usable = false; // this press may be the first tap (it did not get the player up from prone)
+    bool tapped = false; // the last press was a tap
+    bool second = false; // the button is down for the second press
+};
+
+// Called every tick with a button's state; true while the second press of a tap and hold is down.
+bool rest_press_down(RestTap& s, bool down, bool on_foot, DWORD now)
+{
+    if (down && !s.was_down) {
+        s.second = on_foot && s.tapped && now - s.up_at <= kRestGapMs;
+        s.usable = on_foot && !s.second;
+        s.down_at = now;
+        s.tapped = false;
+    } else if (!down && s.was_down) {
+        s.tapped = s.usable && now - s.down_at <= kRestTapMs;
+        s.up_at = now;
+        s.second = false;
+    }
+    s.was_down = down;
+    return s.second && on_foot;
+}
+
+// True while this button's press may still turn out to be the first tap of a rest, so its crouch should wait.
+bool crouch_should_wait(const RestTap& s, DWORD now)
+{
+    if (!g_crouch_wait_ms)
+        return false;
+    if (s.was_down)
+        return s.usable && now - s.down_at <= kRestTapMs;
+    return s.tapped && now - s.up_at < g_crouch_wait_ms;
+}
+
+// What runs when the hold finishes: a rest goes on to the game's own function, anything else is only noted for prone.
+void write_rest_prompt_code(RestPromptCave* cave, uint64_t original)
+{
+    const uint64_t at = reinterpret_cast<uint64_t>(cave->code);
+    const uint8_t code[] = {0x80, 0x3D, 0, 0, 0, 0, 0x00,  // cmp byte [rest], 0
+                            0x74, 0x0C,                    // je prone
+                            0xC6, 0x05, 0, 0, 0, 0, 0x02,  // mov byte [held], 2
+                            0xE9, 0, 0, 0, 0,              // jmp the game's function
+                            0xC6, 0x05, 0, 0, 0, 0, 0x01,  // prone: mov byte [held], 1
+                            0xC3};                         // ret
+    static_assert(sizeof code <= sizeof cave->code);
+    std::memcpy(cave->code, code, sizeof code);
+    const auto put = [&](int where, int next, uint64_t to) {
+        const int32_t r = rel32(at + next, to);
+        std::memcpy(cave->code + where, &r, 4);
+    };
+    put(2, 7, reinterpret_cast<uint64_t>(&cave->rest));
+    put(11, 16, reinterpret_cast<uint64_t>(&cave->held));
+    put(17, 21, original);
+    put(23, 28, reinterpret_cast<uint64_t>(&cave->held));
+}
 
 uint64_t rest_prompt_fired_slot() { return g_game + kRestPromptTableRva + 8ull * kRestPromptFiredEntry; }
 
@@ -670,6 +738,26 @@ uint64_t call_target_at(uint64_t site)
     return site + 5 + rel;
 }
 
+// One of the game's checks, with our say in its answer: (its own answer or allow) and keep.
+void write_rest_check_code(RestPromptCave* cave, uint8_t* c, uint64_t target)
+{
+    const uint64_t at = reinterpret_cast<uint64_t>(c);
+    const uint8_t code[] = {0x48, 0x83, 0xEC, 0x28,       // sub rsp, 28
+                            0xE8, 0, 0, 0, 0,             // call the game's check
+                            0x0A, 0x05, 0, 0, 0, 0,       // or al, [allow]
+                            0x22, 0x05, 0, 0, 0, 0,       // and al, [keep]
+                            0x48, 0x83, 0xC4, 0x28, 0xC3}; // add rsp, 28 ; ret
+    static_assert(sizeof code <= sizeof cave->check_code[0]);
+    std::memcpy(c, code, sizeof code);
+    const auto put = [&](int where, uint64_t to) {
+        const int32_t r = rel32(at + where + 4, to);
+        std::memcpy(c + where, &r, 4);
+    };
+    put(5, target);
+    put(11, reinterpret_cast<uint64_t>(&cave->allow));
+    put(17, reinterpret_cast<uint64_t>(&cave->keep));
+}
+
 void hook_rest_checks()
 {
     RestPromptCave* cave = g_rest_prompt;
@@ -682,16 +770,7 @@ void hook_rest_checks()
             log("hold crouch: check %d is not what was expected, left to the game", i + 1);
             continue;
         }
-        const uint8_t head[] = {0x48, 0x83, 0xEC, 0x28, 0xE8}; // sub rsp, 28 ; call the game's check
-        std::memcpy(c, head, sizeof head);
-        const int32_t to_check = rel32(at + 9, target);
-        std::memcpy(c + 5, &to_check, 4);
-        const uint8_t test[] = {0x80, 0x3D, 0, 0, 0, 0, 0x00}; // cmp byte [allow], 0
-        std::memcpy(c + 9, test, sizeof test);
-        const int32_t to_allow = rel32(at + 16, reinterpret_cast<uint64_t>(&cave->allow));
-        std::memcpy(c + 11, &to_allow, 4);
-        const uint8_t tail[] = {0x74, 0x02, 0xB0, 0x01, 0x48, 0x83, 0xC4, 0x28, 0xC3}; // je +2 ; mov al, 1 ; add rsp, 28 ; ret
-        std::memcpy(c + 16, tail, sizeof tail);
+        write_rest_check_code(cave, c, target);
         FlushInstructionCache(GetCurrentProcess(), c, 32);
         const int32_t to_stub = rel32(site + 5, at);
         g_rest_check_hooked[i] = write_game_code(site + 1, &to_stub, 4);
@@ -847,17 +926,19 @@ void hook_rest_prompt()
         return;
     }
     const uint64_t at = reinterpret_cast<uint64_t>(cave->code);
-    const uint8_t code[] = {0xC6, 0x05, 0, 0, 0, 0, 0x01, 0xC3}; // mov byte [held], 1 ; ret
-    std::memcpy(cave->code, code, sizeof code);
-    const int32_t to_flag = rel32(at + 7, reinterpret_cast<uint64_t>(&cave->held));
-    std::memcpy(cave->code + 2, &to_flag, 4);
+    if (!fits_rel32(at + 21, original)) {
+        log("hold crouch: skipped, the memory is too far from the game");
+        return;
+    }
+    write_rest_prompt_code(cave, original);
+    cave->keep = 1;
     FlushInstructionCache(GetCurrentProcess(), cave, sizeof(RestPromptCave));
     if (!write_game_code(slot, &at, 8)) {
         log("hold crouch: could not write the hook (error %lu)", GetLastError());
         return;
     }
     g_rest_prompt = cave;
-    log("hold crouch: holding crouch goes prone (the game's rest is off)");
+    log("hold crouch: holding crouch goes prone, a tap and then a hold rests");
     hook_rest_checks();
     hook_rest_ground_and_state();
     hook_rest_label();
@@ -868,6 +949,8 @@ void unhook_rest_prompt()
     if (!g_rest_prompt)
         return;
     g_rest_prompt->allow = 0;
+    g_rest_prompt->rest = 0;
+    g_rest_prompt->keep = 1;
     unhook_rest_label();
     unhook_rest_checks();
     const uint64_t original = g_game + kRestPromptFiredRva;
@@ -876,12 +959,81 @@ void unhook_rest_prompt()
     g_rest_prompt = nullptr; // the page stays: a game thread may still be inside it
 }
 
-// True once each time a crouch hold finishes.
+// True once each time a crouch hold finishes, except as a rest: the game has started that one by itself.
 bool crouch_hold_completed()
 {
     if (!g_rest_prompt || !g_rest_prompt->held)
         return false;
+    const bool rested = g_rest_prompt->held == 2;
     g_rest_prompt->held = 0;
+    if (rested)
+        log_event("controls: crouch tapped and held, resting");
+    return !rested;
+}
+
+// The rules hook_rest_checks and hook_rest_ground_and_state lift for prone still hold for rest: standing still, not
+// running, and on a spot the game lets the player rest on. The game's other reasons to say no were never lifted.
+constexpr uint64_t kRestSpotFlagRva = 0xA945731;
+float speed_of(uint64_t a, uint64_t b);
+
+bool rest_allowed_here(uint64_t a, uint64_t b)
+{
+    return *reinterpret_cast<const volatile uint8_t*>(g_game + kRestSpotFlagRva) == 1 &&
+           *reinterpret_cast<const volatile uint32_t*>(g_game + kPlayerStateRva) != kPlayerStateRunning &&
+           !move_input_held() && speed_of(a, b) <= 0.2f;
+}
+
+// The hold's prompt says what this hold will do. One 8-byte write, so the game never reads half a word.
+void set_rest_label(bool rest)
+{
+    if (!g_rest_label)
+        return;
+    char word[8] = {};
+    std::strcpy(word, rest ? "Rest" : "Prone");
+    uint64_t bytes = 0;
+    std::memcpy(&bytes, word, sizeof bytes);
+    *reinterpret_cast<volatile uint64_t*>(g_rest_label->word) = bytes;
+}
+
+// The hook's code: refuse a stance or go on into the game's function at `at`. False if it does not fit.
+bool write_hold_code(HoldCave* cave, uint64_t at)
+{
+    std::memcpy(cave->tag, kHoldTag, 8);
+    uint8_t* const original = cave->code + kHoldOriginalAt; // the replaced instructions, then back into the game
+    uint8_t* c = cave->code;
+    const auto here = [&] { return reinterpret_cast<uint64_t>(c); };
+    const auto put = [&](std::initializer_list<uint8_t> b) { for (uint8_t x : b) *c++ = x; };
+    const auto put32 = [&](int32_t v) { std::memcpy(c, &v, 4); c += 4; };
+    const auto rip = [&](std::initializer_list<uint8_t> op, uint64_t target, int after = 0) {
+        put(op);
+        put32(rel32(here() + 4 + after, target));
+    };
+    rip({0x80, 0x3D}, reinterpret_cast<uint64_t>(&cave->on), 1); // cmp byte [on], 0
+    put({0x00});
+    rip({0x0F, 0x84}, reinterpret_cast<uint64_t>(original));                // je original
+    rip({0x48, 0x3B, 0x0D}, reinterpret_cast<uint64_t>(&cave->obj));        // cmp rcx, [obj]
+    rip({0x0F, 0x85}, reinterpret_cast<uint64_t>(original));                // jne original
+    rip({0x80, 0x3D}, reinterpret_cast<uint64_t>(&cave->crouch_only), 1);   // cmp byte [crouch_only], 0
+    put({0x00, 0x74, 0x0B});                                                // je prone
+    put({0x83, 0xFA, 0x01});                                                // cmp edx, 1
+    rip({0x0F, 0x85}, reinterpret_cast<uint64_t>(original));                // jne original
+    put({0xEB, 0x09});                                                      // jmp refuse
+    put({0x83, 0xFA, 0x02});                                                // prone: cmp edx, 2
+    rip({0x0F, 0x84}, reinterpret_cast<uint64_t>(original));                // je original (prone itself is fine)
+    put({0x48, 0x8B, 0x04, 0x24});                                          // mov rax, [rsp]
+    rip({0x48, 0x89, 0x05}, reinterpret_cast<uint64_t>(&cave->last_return)); // mov [last_return], rax
+    rip({0x89, 0x15}, reinterpret_cast<uint64_t>(&cave->last_stance));      // mov [last_stance], edx
+    rip({0x44, 0x89, 0x05}, reinterpret_cast<uint64_t>(&cave->last_r8));    // mov [last_r8], r8d
+    rip({0x44, 0x89, 0x0D}, reinterpret_cast<uint64_t>(&cave->last_r9));    // mov [last_r9], r9d
+    rip({0xFF, 0x05}, reinterpret_cast<uint64_t>(&cave->refused));          // inc dword [refused]
+    put({0xC3});                                                            // ret
+    if (c > original) {
+        return false;
+    }
+    c = original;
+    for (uint8_t x : kSetStanceCode)
+        *c++ = x;
+    rip({0xE9}, at + sizeof kSetStanceCode);
     return true;
 }
 
@@ -903,38 +1055,12 @@ void hook_set_stance()
         log("hold: skipped, no memory near the game");
         return;
     }
-    std::memcpy(cave->tag, kHoldTag, 8);
-    uint8_t* const original = cave->code + 0x50; // the replaced instructions, then back into the game
-    uint8_t* c = cave->code;
-    const auto here = [&] { return reinterpret_cast<uint64_t>(c); };
-    const auto put = [&](std::initializer_list<uint8_t> b) { for (uint8_t x : b) *c++ = x; };
-    const auto put32 = [&](int32_t v) { std::memcpy(c, &v, 4); c += 4; };
-    const auto rip = [&](std::initializer_list<uint8_t> op, uint64_t target, int after = 0) {
-        put(op);
-        put32(rel32(here() + 4 + after, target));
-    };
-    rip({0x80, 0x3D}, reinterpret_cast<uint64_t>(&cave->on), 1); // cmp byte [on], 0
-    put({0x00});
-    rip({0x0F, 0x84}, reinterpret_cast<uint64_t>(original));                // je original
-    rip({0x48, 0x3B, 0x0D}, reinterpret_cast<uint64_t>(&cave->obj));        // cmp rcx, [obj]
-    rip({0x0F, 0x85}, reinterpret_cast<uint64_t>(original));                // jne original
-    put({0x83, 0xFA, 0x02});                                                // cmp edx, 2
-    rip({0x0F, 0x84}, reinterpret_cast<uint64_t>(original));                // je original (prone itself is fine)
-    put({0x48, 0x8B, 0x04, 0x24});                                          // mov rax, [rsp]
-    rip({0x48, 0x89, 0x05}, reinterpret_cast<uint64_t>(&cave->last_return)); // mov [last_return], rax
-    rip({0x89, 0x15}, reinterpret_cast<uint64_t>(&cave->last_stance));      // mov [last_stance], edx
-    rip({0xFF, 0x05}, reinterpret_cast<uint64_t>(&cave->refused));          // inc dword [refused]
-    put({0xC3});                                                            // ret
-    if (c > original) {
+    if (!write_hold_code(cave, at)) {
         log("hold: skipped, the patch code does not fit");
         VirtualFree(cave, 0, MEM_RELEASE);
         return;
     }
-    c = original;
-    for (uint8_t x : kSetStanceCode)
-        *c++ = x;
-    rip({0xE9}, at + sizeof kSetStanceCode);
-    if (!fits_rel32(at + 5, reinterpret_cast<uint64_t>(cave->code)) || !fits_rel32(here(), at + sizeof kSetStanceCode)) {
+    if (!fits_rel32(at + 5, reinterpret_cast<uint64_t>(cave->code)) || !fits_rel32(reinterpret_cast<uint64_t>(cave + 1), at + sizeof kSetStanceCode)) {
         log("hold: skipped, the memory found is too far from the game");
         VirtualFree(cave, 0, MEM_RELEASE);
         return;
@@ -966,7 +1092,9 @@ void step_hold(uint64_t a, uint64_t b)
 {
     if (!g_hold)
         return;
-    uint8_t* obj = g_prone ? player_motion_object(a, b) : nullptr;
+    const bool wait = g_crouch_waits && !g_prone;
+    uint8_t* obj = g_prone || wait ? player_motion_object(a, b) : nullptr;
+    g_hold->crouch_only = wait;
     g_hold->obj = reinterpret_cast<uint64_t>(obj);
     g_hold->on = obj ? 1 : 0;
 }
@@ -2198,12 +2326,107 @@ uint32_t player_stance(uint64_t a, uint64_t b)
     return obj ? live_stance(obj) : 0;
 }
 
+// The buttons themselves are read, not the game's crouch action: that one belongs to the tap and may never read as
+// pressed during a hold. Each button has its own tap record. B / Circle and left Ctrl are the defaults of the game and
+// of vodka; the other two are what learn_crouch_key found, for a player who moved crouch elsewhere.
+RestTap g_rest_taps[4];
+
+// The game reads the word once, when it makes the prompt, and keeps that prompt for as long as the player could rest.
+// So the word is changed right after the first tap, before the second press, and the game is told for a moment that
+// there is no prompt; it then makes a new one with the new word. Never while a button is down (that would end the
+// hold) or while the player state is not 0 (it is 23 while resting); then it is done as soon as that is over.
+constexpr int kPromptDropTicks = 2;
+
+struct RestWord {
+    bool rest = false; // the word is "Rest"
+    int drop = 0;      // ticks left with the prompt dropped
+};
+RestWord g_rest_word;
+
+// A tap's crouch waits a moment, so that a tap and hold rests without crouching first. Only while standing still where
+// resting is possible; everywhere else crouch is as quick as ever. The game's request is refused in the stance hook and
+// handed to the game's own function, with the same arguments, once no second press has come.
+void step_crouch_wait(uint64_t a, uint64_t b, bool wait, bool second)
+{
+    static uint32_t refused_before = 0;
+    if (!g_hold || wait == g_crouch_waits)
+        return;
+    g_crouch_waits = wait;
+    if (wait) {
+        refused_before = g_hold->refused;
+        return;
+    }
+    if (second || g_hold->refused == refused_before) // a rest, or the game never asked for a crouch
+        return;
+    uint8_t* obj = player_motion_object(a, b);
+    if (!obj || reinterpret_cast<uint64_t>(obj) != g_hold->obj || g_prone || g_job.on)
+        return;
+    using SetStance = void(__fastcall*)(uint8_t* obj, uint32_t stance, uint32_t r8, uint32_t r9);
+    reinterpret_cast<SetStance>(reinterpret_cast<uint64_t>(g_hold->code + kHoldOriginalAt))(obj, 1, g_hold->last_r8, g_hold->last_r9);
+}
+
+// Called every tick; true while the game's prompt may stay.
+bool step_rest_word(RestWord& s, bool want_rest, bool may_drop)
+{
+    if (want_rest != s.rest) {
+        s.rest = want_rest;
+        s.drop = kPromptDropTicks;
+    }
+    if (!s.drop || !may_drop)
+        return true;
+    --s.drop;
+    return false;
+}
+
+void step_rest(uint64_t a, uint64_t b)
+{
+    if (!g_rest_prompt)
+        return;
+    constexpr int kPadB = 13; // bit of 0x2000
+    bool pad_b = false;
+    for (const auto& pad : g_pad_age)
+        pad_b |= pad[kPadB] != 255;
+    const bool down[4] = {pad_b, g_key_age[VK_LCONTROL] != 255, g_crouch_pad >= 0 && g_pad_age[g_crouch_pad][g_crouch_bit] != 255,
+                          g_crouch_vk && g_key_age[g_crouch_vk] != 255};
+    const DWORD now = GetTickCount();
+    const bool on_foot = !g_prone && !g_job.on;
+    bool second = false, waiting = false, any_down = false, may_be_tap = false; // waiting: a tap was made, a second press may follow
+    for (int i = 0; i < 4; ++i) {
+        RestTap& s = g_rest_taps[i];
+        second |= rest_press_down(s, down[i], on_foot, now);
+        waiting |= on_foot && s.tapped && now - s.up_at <= kRestGapMs;
+        any_down |= down[i];
+        may_be_tap |= crouch_should_wait(s, now);
+    }
+    const bool can_rest = rest_allowed_here(a, b);
+    const bool rest = second && can_rest;
+    g_rest_prompt->rest = rest;
+    const bool resting = *reinterpret_cast<const volatile uint32_t*>(g_game + kPlayerStateRva) != 0;
+    step_crouch_wait(a, b, may_be_tap && on_foot && !second && !resting && g_prev_stance == 0 && can_rest, second);
+    const bool was_rest_word = g_rest_word.rest;
+    const bool want_rest_word = rest || (!any_down && waiting && can_rest);
+    const bool keep = step_rest_word(g_rest_word, want_rest_word, !any_down && !resting);
+    if (g_rest_word.rest != was_rest_word)
+        set_rest_label(g_rest_word.rest);
+    g_rest_prompt->keep = keep;
+}
+
 void step_controls()
 {
     uint64_t a = 0, b = 0;
     if (!player_ped(a, b)) {
-        if (g_rest_prompt)
+        if (g_rest_prompt) {
             g_rest_prompt->allow = 0;
+            g_rest_prompt->rest = 0;
+            g_rest_prompt->keep = 1;
+        }
+        set_rest_label(false);
+        g_rest_word = {};
+        g_crouch_waits = false;
+        if (g_hold)
+            g_hold->on = 0;
+        for (RestTap& s : g_rest_taps)
+            s = {};
         return;
     }
     const uint32_t stance_before = g_prev_stance;
@@ -2219,6 +2442,7 @@ void step_controls()
     const bool raw_tap = raw_down && !g_raw_was_down;
     g_raw_was_down = raw_down;
     const bool tap = game_tap || (g_prone && raw_tap);
+    step_rest(a, b);
     if (g_rest_prompt)
         g_rest_prompt->allow = !g_prone && !g_job.on && can_go_prone(a, b);
     if (crouch_hold_completed() && !g_prone && !g_job.on && can_go_prone(a, b)) {
@@ -2350,7 +2574,7 @@ constexpr char kDefaultSettings[] = R"(; =======================================
 
 ; Holding crouch goes prone. Tapping it still crouches.
 ; While prone, Crouch and Jump get you up. Pressing Crouch makes you crouch, Jump gets you up standing.
-; The game's own Rest (hold crouch while standing still) is not available while this is on. The Rest function will be brought back in future updates.
+; To Rest, tap crouch and then hold it, while standing still. Where the game doesn't allow resting, that goes prone too.
 ; With 0 the mod does nothing: holding crouch rests as in the game, and there is no prone.
 ; Setting type: Boolean (0 or 1)
 ; Default value: 1
@@ -2397,6 +2621,12 @@ RunTransitionAbove = 3.0
 ; Setting type: Whole number, 0 to 1000
 ; Default value: 150
 ShotDelay = 150
+
+; Tapping crouch while standing still: wait (ms) for a second press before crouching, so that tap and hold rests without crouching first.
+; Crouch has no delay while moving, or where the game doesn't allow resting. 0 turns the delay off; tap and hold then crouches before resting.
+; Setting type: Whole number, 0 to 400
+; Default value: 150
+RestCrouchDelay = 150
 
 
 [Debug]
@@ -2516,11 +2746,13 @@ void load_settings()
     g_moving_speed = setting_number(path, "WalkTransitionAbove", g_moving_speed, 0.1f, 3.0f);
     g_fast_speed = setting_number(path, "RunTransitionAbove", g_fast_speed, 1.0f, 8.0f);
     g_shot_delay_ms = static_cast<DWORD>(setting_number(path, "ShotDelay", static_cast<float>(g_shot_delay_ms), 0.0f, 1000.0f));
+    g_crouch_wait_ms = static_cast<DWORD>(setting_number(path, "RestCrouchDelay", static_cast<float>(g_crouch_wait_ms), 0.0f, 400.0f));
     log("settings: animation speeds, get down %.2f %.2f %.2f, get up %.2f %.2f %.2f (still, walking, running)",
         g_speeds.down_still, g_speeds.down_walking, g_speeds.down_running, g_speeds.up_still, g_speeds.up_walking,
         g_speeds.up_running);
-    log("settings: detailed log %s, walking get-down above %.2f m/s, running get-down above %.2f m/s, shot delay %lu ms",
-        g_detailed_log ? "on" : "off", g_moving_speed, g_fast_speed, g_shot_delay_ms);
+    log("settings: detailed log %s, walking get-down above %.2f m/s, running get-down above %.2f m/s, shot delay %lu ms, rest crouch delay %lu ms",
+        g_detailed_log ? "on" : "off", g_moving_speed, g_fast_speed, g_shot_delay_ms,
+        g_crouch_wait_ms);
     log("settings: hold crouch to go prone %s, handgun style key %s (%s)", g_hold_crouch ? "on" : "OFF, prone is off",
         w[0] ? w : "none", g_keys[0].vk ? "on" : "off, chest-down");
 }
