@@ -14,6 +14,7 @@ The game has prone animations and prone aim data, but the devs left them unused.
 - You can go prone and get up while moving too. The animation depends on how fast you're going: standing still, walking and running each have their own animation to get down, and lying still, crawling and fast crawling each have their own animation to get up.
 - Crawl with the normal movement keys.
 - Aim, shoot, and reload while prone.
+- On slopes, the body follows the ground. Lying still, the player stays in place instead of sliding down.
 - Optional: You can switch the aim style for pistols between two handed and one handed, it looks good behind low cover. Off by default in the **INI**.
 
 ## Requirements
@@ -64,7 +65,8 @@ Values outside a setting's range are clamped to it.
 - Every now and then aiming with a handgun may flash a different pose.
 - Some small hitches in the animations, will be worked on in future updates.
 - Getting up while crawling can still "slide" a little.
-- The body doesn't follow the slope of the ground while prone, so on hills parts of the player float or sink. Update planned.
+- On ground steeper than about 45 degrees the body stays level, so parts of the player float or sink there.
+- On a slope, the player can still slide a little while aiming and moving at the same time.
 - With a mouse, a quick shot without aiming is sent as a real left click once the gun is up. On a controller it's a short right-trigger press on a small virtual controller instead, so the game stays on the controller.
 
 ## Log
