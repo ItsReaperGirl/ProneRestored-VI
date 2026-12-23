@@ -8,8 +8,8 @@
 // implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License
 // (LICENSE) for more details.
 //
-// What it does: the prone key (Z), or a controller button if one is set, goes prone and back up into a crouch; while prone, crouch gets up into a crouch and
-// jump onto the feet. Getting down and up uses the engine's own prone transition clips. Aiming in prone is the
+// What it does: holding crouch goes prone, it replaces the rest function; while
+// prone, pressing crouch makes you get up and crouch, pressing jump gets you up standing. Getting down and up uses the engine's own prone transition clips and works even when walking/running/sprinting. Aiming in prone is the
 // engine's own aim: three refusals in its weapon code are patched out, and its aim tree (which has no prone branch) is
 // answered with aim definitions built from the engine's own prone poses and sweeps. Reloads keep the side they start
 // on; a shot without aim aims first. An optional key switches the handgun's prone aim style.
@@ -190,7 +190,7 @@ vise_handle_t g_tick{};
 FILE* g_log = nullptr;
 Job g_job;
 bool g_prone = false; // prone by our doing, not yet left
-Key g_keys[] = {{'Z', false}, {0, false}}; // [0] prone, [1] handgun style; vk 0 = unbound
+Key g_keys[] = {{0, false}}; // [0] handgun style; vk 0 = unbound
 
 void log(const char* fmt, ...)
 {
@@ -540,7 +540,23 @@ using MotionObject = uint8_t*(__fastcall*)(uint32_t motion_handle);
 constexpr uint64_t kRequestLocomotionRva = 0x5C193F0;
 constexpr uint8_t kRequestLocomotionCode[] = {0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x68};
 using RequestLocomotion = void(__fastcall*)(uint8_t* ped, int speed_class, float blend);
-bool g_prone_key = false;
+
+// The two functions above get called every tick, so before doing anything we make sure this is the game build the
+// mod was made for (1.0.2.1). If it isn't, the mod switches itself off instead of risking a crash. We compare bytes
+// a little way into each function, not the first ones: another mod may have hooked the start, and that shouldn't
+// switch us off.
+constexpr uint8_t kHandleToPedInside[] = {0x48, 0x89, 0xC6, 0x48, 0x8B, 0x00, 0xBA, 0x59, 0x16, 0x82, 0x94}; // at +0x526E34F
+constexpr uint8_t kMotionObjectInside[] = {0x81, 0xE1, 0xFF, 0xFF, 0x01, 0x00, 0x0F, 0xAF, 0x0D, 0xF1, 0xF6, 0xE1, 0x05}; // at +0x4D9F7CE
+bool g_build_ok = false; // false: the mod does nothing at all
+
+bool game_is_expected_build()
+{
+    if (!g_game || g_game_size < kRequestLocomotionRva + sizeof kRequestLocomotionCode)
+        return false;
+    return std::memcmp(reinterpret_cast<const void*>(g_game + kHandleToPedRva + 0x0F), kHandleToPedInside, sizeof kHandleToPedInside) == 0 &&
+           std::memcmp(reinterpret_cast<const void*>(g_game + kMotionObjectRva + 0x0E), kMotionObjectInside, sizeof kMotionObjectInside) == 0 &&
+           std::memcmp(reinterpret_cast<const void*>(g_game + kRequestLocomotionRva), kRequestLocomotionCode, sizeof kRequestLocomotionCode) == 0;
+}
 
 uint8_t* player_ped_pointer(uint64_t a, uint64_t b)
 {
@@ -585,6 +601,289 @@ constexpr uint32_t kInputAim = 0xF84FA74F;
 
 bool control(uint64_t native, uint32_t input);
 bool game_stance(uint64_t a, uint64_t b, uint32_t stance, uint32_t state, float blend);
+
+// ---- hold crouch: prone where the game would rest ----
+// Holding crouch normally makes you rest. The game handles that with a prompt (8C955209), and when the hold
+// finishes it runs one small function (+0x36FC360, entry 63 of the table at +0x64CA9D0) that tells the game to
+// start resting. With HoldCrouch on we swap that function for our own, so the game never rests and step_controls
+// goes prone instead. The game still decides when the prompt shows up.
+constexpr uint64_t kRestPromptTableRva = 0x64CA9D0;
+constexpr int kRestPromptFiredEntry = 63;
+constexpr uint64_t kRestPromptFiredRva = 0x36FC360;
+constexpr uint8_t kRestPromptFiredCode[] = {0xC6, 0x05, 0x5E, 0x91, 0x24, 0x07, 0x01, 0xC3}; // mov byte [rip+x], 1 ; ret
+
+// The game only lets you rest in some places, and prone shouldn't have those limits. Before it shows the prompt,
+// the game (+0xCAE4E0) asks three functions:
+//   +0xCAE6B0  are you standing still?      -> we answer yes whenever prone is possible
+//   +0xB8DE00  are you starting or stopping? -> same
+//   +0xCAEA30  a long list of other reasons to say no. We leave it alone except for two of them:
+//       +0xCAEBEA  you're standing on a prop or a car -> removed
+//       +0xCAEA36  the player state (+0xA94542C) isn't 0. Running is state 5, so we let state 5 through
+//                  whenever prone is possible. Every other state still gets the game's no.
+// After those three, the prompt's own "can I show" function (+0x2043010) checks one more thing: a flag at
+// +0xA945731 for "you can rest on this spot". It's off on a table or a car, so we skip that check (+0x2043070).
+// The game's functions still run, we only change the answers. Jumping still works because the game says no through
+// a different exit (+0xCAEABF) the moment a jump starts, and we don't touch that one.
+struct RestCheck {
+    uint64_t call_rva;
+    uint64_t target_rva;
+};
+constexpr RestCheck kRestChecks[] = {{0xCAE4EF, 0xCAE6B0}, {0xCAE4FC, 0xB8DE00}};
+constexpr int kRestCheckCount = sizeof kRestChecks / sizeof kRestChecks[0];
+constexpr uint64_t kRestOnPropRva = 0xCAEBEA;
+constexpr uint8_t kRestOnPropCode[] = {0x0F, 0x82, 0xA2, 0x00, 0x00, 0x00}; // jb "no"
+constexpr uint8_t kRestOnPropOff[] = {0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
+constexpr uint64_t kRestSpotRva = 0x2043069;
+constexpr uint8_t kRestSpotCode[] = {0x80, 0x3D, 0xC1, 0x26, 0x90, 0x08, 0x01, 0x75, 0x50}; // cmp byte [flag], 1 ; jne "no"
+constexpr uint8_t kRestSpotOff[] = {0x90, 0x90};                                             // in place of the jne
+constexpr uint64_t kRestStateCallRva = 0xCAEA36;
+constexpr uint64_t kRestStateCheckRva = 0x48DEF0;
+constexpr uint64_t kPlayerStateRva = 0xA94542C;
+constexpr uint8_t kPlayerStateRunning = 5;
+
+struct RestPromptCave {
+    volatile uint8_t held;  // +0x00 1 = the hold completed, not yet acted on
+    volatile uint8_t allow; // +0x01 1 = answer the three checks with yes (set every tick)
+    uint8_t pad[14];
+    uint8_t code[16];
+    uint8_t check_code[kRestCheckCount][32];
+    uint8_t state_code[32];
+};
+RestPromptCave* g_rest_prompt = nullptr;
+bool g_hold_crouch = true; // [Controls] HoldCrouch
+
+uint64_t rest_prompt_fired_slot() { return g_game + kRestPromptTableRva + 8ull * kRestPromptFiredEntry; }
+
+bool g_rest_check_hooked[kRestCheckCount] = {};
+bool g_rest_on_prop_off = false;
+bool g_rest_state_hooked = false;
+bool g_rest_spot_off = false;
+
+// Which function the game's call at this address goes to right now. 0 if it isn't a call.
+uint64_t call_target_at(uint64_t site)
+{
+    auto* code = reinterpret_cast<const uint8_t*>(site);
+    if (IsBadReadPtr(code, 5) || code[0] != 0xE8)
+        return 0;
+    int32_t rel = 0;
+    std::memcpy(&rel, code + 1, 4);
+    return site + 5 + rel;
+}
+
+void hook_rest_checks()
+{
+    RestPromptCave* cave = g_rest_prompt;
+    for (int i = 0; i < kRestCheckCount; ++i) {
+        const uint64_t site = g_game + kRestChecks[i].call_rva;
+        const uint64_t target = g_game + kRestChecks[i].target_rva;
+        uint8_t* c = cave->check_code[i];
+        const uint64_t at = reinterpret_cast<uint64_t>(c);
+        if (call_target_at(site) != target || !fits_rel32(site + 5, at) || !fits_rel32(at + 9, target)) {
+            log("hold crouch: check %d is not what was expected, left to the game", i + 1);
+            continue;
+        }
+        const uint8_t head[] = {0x48, 0x83, 0xEC, 0x28, 0xE8}; // sub rsp, 28 ; call the game's check
+        std::memcpy(c, head, sizeof head);
+        const int32_t to_check = rel32(at + 9, target);
+        std::memcpy(c + 5, &to_check, 4);
+        const uint8_t test[] = {0x80, 0x3D, 0, 0, 0, 0, 0x00}; // cmp byte [allow], 0
+        std::memcpy(c + 9, test, sizeof test);
+        const int32_t to_allow = rel32(at + 16, reinterpret_cast<uint64_t>(&cave->allow));
+        std::memcpy(c + 11, &to_allow, 4);
+        const uint8_t tail[] = {0x74, 0x02, 0xB0, 0x01, 0x48, 0x83, 0xC4, 0x28, 0xC3}; // je +2 ; mov al, 1 ; add rsp, 28 ; ret
+        std::memcpy(c + 16, tail, sizeof tail);
+        FlushInstructionCache(GetCurrentProcess(), c, 32);
+        const int32_t to_stub = rel32(site + 5, at);
+        g_rest_check_hooked[i] = write_game_code(site + 1, &to_stub, 4);
+    }
+}
+
+// ---- the hold's prompt says Prone ----
+// The game shows the hold as "REST" next to the crouch button, and it should say PRONE. The game has no "Prone"
+// text of its own, so we give it ours: when the game looks up the label "Rest" (36118290), it picks up the text at
+// +0xC3F49E, and that's where we hand it our own word instead.
+constexpr uint64_t kTextResolvedRva = 0xC3F49E;
+constexpr uint32_t kRestLabel = 0x36118290;
+constexpr uint8_t kTextResolvedCode[] = {0x48, 0x8B, 0x7C, 0x24, 0x40, 0x8A, 0x4E, 0x2F}; // mov rdi,[rsp+40] ; mov cl,[rsi+2F]
+struct RestLabelCave {
+    char word[32];
+    uint8_t code[32];
+};
+RestLabelCave* g_rest_label = nullptr;
+uint8_t g_rest_label_jump[5] = {};
+
+void hook_rest_label()
+{
+    const uint64_t at = g_game + kTextResolvedRva;
+    if (std::memcmp(reinterpret_cast<void*>(at), kTextResolvedCode, sizeof kTextResolvedCode) != 0) {
+        log("hold crouch: the text code is not what was expected, the prompt keeps the game's word");
+        return;
+    }
+    auto* cave = reinterpret_cast<RestLabelCave*>(alloc_cave_near_game());
+    if (!cave)
+        return;
+    std::strcpy(cave->word, "Prone");
+    uint8_t* c = cave->code;
+    const uint64_t base = reinterpret_cast<uint64_t>(c);
+    int n = 0;
+    const auto put = [&](std::initializer_list<uint8_t> b) { for (uint8_t x : b) c[n++] = x; };
+    const auto rip = [&](uint64_t to) {
+        const int32_t r = rel32(base + n + 4, to);
+        std::memcpy(c + n, &r, 4);
+        n += 4;
+    };
+    put({0x48, 0x8B, 0x7C, 0x24, 0x40});             // mov rdi, [rsp+40]   (the replaced instruction)
+    put({0x81, 0x7E, 0x28});                         // cmp dword [rsi+28], the Rest label
+    for (int i = 0; i < 4; ++i)
+        c[n++] = static_cast<uint8_t>(kRestLabel >> (8 * i));
+    put({0x75, 0x07});                               // jne back
+    put({0x48, 0x8D, 0x3D});                         // lea rdi, [word]
+    rip(reinterpret_cast<uint64_t>(cave->word));
+    put({0xE9});                                     // back: jmp the next instruction
+    rip(at + 5);
+    FlushInstructionCache(GetCurrentProcess(), cave, sizeof(RestLabelCave));
+    uint8_t jump[5] = {0xE9, 0, 0, 0, 0};
+    const int32_t to_cave = rel32(at + 5, base);
+    std::memcpy(jump + 1, &to_cave, 4);
+    if (!fits_rel32(at + 5, base) || !write_game_code(at, jump, sizeof jump))
+        return;
+    std::memcpy(g_rest_label_jump, jump, sizeof jump);
+    g_rest_label = cave;
+}
+
+void unhook_rest_label()
+{
+    if (!g_rest_label)
+        return;
+    restore_game_code(g_game + kTextResolvedRva, g_rest_label_jump, kTextResolvedCode, sizeof g_rest_label_jump, "hold crouch");
+    g_rest_label = nullptr; // the page stays: the game keeps pointing at the word
+}
+
+// The two things we change inside the game's third check, plus the "can rest on this spot" check.
+void hook_rest_ground_and_state()
+{
+    RestPromptCave* cave = g_rest_prompt;
+    const uint64_t prop = g_game + kRestOnPropRva;
+    if (std::memcmp(reinterpret_cast<void*>(prop), kRestOnPropCode, sizeof kRestOnPropCode) == 0)
+        g_rest_on_prop_off = write_game_code(prop, kRestOnPropOff, sizeof kRestOnPropOff);
+    else
+        log("hold crouch: the prop and car rule is not what was expected, left to the game");
+    const uint64_t spot = g_game + kRestSpotRva;
+    if (std::memcmp(reinterpret_cast<void*>(spot), kRestSpotCode, sizeof kRestSpotCode) == 0)
+        g_rest_spot_off = write_game_code(spot + 7, kRestSpotOff, sizeof kRestSpotOff);
+    else
+        log("hold crouch: the resting spot rule is not what was expected, left to the game");
+    const uint64_t site = g_game + kRestStateCallRva;
+    const uint64_t target = g_game + kRestStateCheckRva;
+    uint8_t* c = cave->state_code;
+    const uint64_t at = reinterpret_cast<uint64_t>(c);
+    if (call_target_at(site) != target || !fits_rel32(site + 5, at) || !fits_rel32(at + 26, target) ||
+        !fits_rel32(at + 6, g_game + kPlayerStateRva)) {
+        log("hold crouch: the player state rule is not what was expected, left to the game");
+        return;
+    }
+    const uint8_t code[] = {0x8B, 0x05, 0, 0, 0, 0,                    // mov eax, [player state]
+                            0x83, 0xF8, kPlayerStateRunning,           // cmp eax, running
+                            0x75, 0x0C,                                // jne the game's check
+                            0x80, 0x3D, 0, 0, 0, 0, 0x00,              // cmp byte [allow], 0
+                            0x74, 0x03,                                // je the game's check
+                            0x31, 0xC0, 0xC3,                          // xor eax, eax ; ret ("the state is fine")
+                            0xE9, 0, 0, 0, 0};                         // jmp the game's check
+    std::memcpy(c, code, sizeof code);
+    const int32_t to_state = rel32(at + 6, g_game + kPlayerStateRva);
+    std::memcpy(c + 2, &to_state, 4);
+    const int32_t to_allow = rel32(at + 18, reinterpret_cast<uint64_t>(&cave->allow));
+    std::memcpy(c + 13, &to_allow, 4);
+    const int32_t to_check = rel32(at + 28, target);
+    std::memcpy(c + 24, &to_check, 4);
+    FlushInstructionCache(GetCurrentProcess(), c, 32);
+    const int32_t to_stub = rel32(site + 5, at);
+    g_rest_state_hooked = write_game_code(site + 1, &to_stub, 4);
+}
+
+void unhook_rest_ground_and_state()
+{
+    if (g_rest_on_prop_off)
+        write_game_code(g_game + kRestOnPropRva, kRestOnPropCode, sizeof kRestOnPropCode);
+    g_rest_on_prop_off = false;
+    if (g_rest_spot_off)
+        write_game_code(g_game + kRestSpotRva + 7, kRestSpotCode + 7, 2);
+    g_rest_spot_off = false;
+    if (g_rest_state_hooked) {
+        const uint64_t site = g_game + kRestStateCallRva;
+        const int32_t back = rel32(site + 5, g_game + kRestStateCheckRva);
+        write_game_code(site + 1, &back, 4);
+    }
+    g_rest_state_hooked = false;
+}
+
+void unhook_rest_checks()
+{
+    unhook_rest_ground_and_state();
+    for (int i = 0; i < kRestCheckCount; ++i) {
+        if (!g_rest_check_hooked[i])
+            continue;
+        const uint64_t site = g_game + kRestChecks[i].call_rva;
+        const int32_t back = rel32(site + 5, g_game + kRestChecks[i].target_rva);
+        write_game_code(site + 1, &back, 4);
+        g_rest_check_hooked[i] = false;
+    }
+}
+
+void hook_rest_prompt()
+{
+    if (!g_game || g_rest_prompt)
+        return;
+    const uint64_t slot = rest_prompt_fired_slot();
+    const uint64_t original = g_game + kRestPromptFiredRva;
+    if (IsBadReadPtr(reinterpret_cast<void*>(slot), 8) || *reinterpret_cast<uint64_t*>(slot) != original ||
+        std::memcmp(reinterpret_cast<void*>(original), kRestPromptFiredCode, sizeof kRestPromptFiredCode) != 0) {
+        log("hold crouch: skipped, the game's rest prompt is not what was expected");
+        return;
+    }
+    auto* cave = reinterpret_cast<RestPromptCave*>(alloc_cave_near_game());
+    if (!cave) {
+        log("hold crouch: skipped, no memory near the game");
+        return;
+    }
+    const uint64_t at = reinterpret_cast<uint64_t>(cave->code);
+    const uint8_t code[] = {0xC6, 0x05, 0, 0, 0, 0, 0x01, 0xC3}; // mov byte [held], 1 ; ret
+    std::memcpy(cave->code, code, sizeof code);
+    const int32_t to_flag = rel32(at + 7, reinterpret_cast<uint64_t>(&cave->held));
+    std::memcpy(cave->code + 2, &to_flag, 4);
+    FlushInstructionCache(GetCurrentProcess(), cave, sizeof(RestPromptCave));
+    if (!write_game_code(slot, &at, 8)) {
+        log("hold crouch: could not write the hook (error %lu)", GetLastError());
+        return;
+    }
+    g_rest_prompt = cave;
+    log("hold crouch: holding crouch goes prone (the game's rest is off)");
+    hook_rest_checks();
+    hook_rest_ground_and_state();
+    hook_rest_label();
+}
+
+void unhook_rest_prompt()
+{
+    if (!g_rest_prompt)
+        return;
+    g_rest_prompt->allow = 0;
+    unhook_rest_label();
+    unhook_rest_checks();
+    const uint64_t original = g_game + kRestPromptFiredRva;
+    if (*reinterpret_cast<uint64_t*>(rest_prompt_fired_slot()) == reinterpret_cast<uint64_t>(g_rest_prompt->code))
+        write_game_code(rest_prompt_fired_slot(), &original, 8);
+    g_rest_prompt = nullptr; // the page stays: a game thread may still be inside it
+}
+
+// True once each time a crouch hold finishes.
+bool crouch_hold_completed()
+{
+    if (!g_rest_prompt || !g_rest_prompt->held)
+        return false;
+    g_rest_prompt->held = 0;
+    return true;
+}
 
 void hook_set_stance()
 {
@@ -1271,8 +1570,6 @@ void step_gate()
 void on_key(int vk)
 {
     if (vk == g_keys[0].vk)
-        g_prone_key = true;
-    else if (vk == g_keys[1].vk)
         g_handgun_style_key = true;
 }
 
@@ -1459,101 +1756,6 @@ bool raw_crouch_down()
     if (g_crouch_pad >= 0)
         down |= g_pad_age[g_crouch_pad][g_crouch_bit] != 255;
     return down;
-}
-
-// ---- the controller's prone button ----
-// D-pad left by default. While aiming the game keeps it (shoulder swap, which switches the rh and lh sweeps), so it
-// only toggles prone outside the aim. With LB or RB held it is left alone: other mods use those combos (VISE's menu is
-// RB + d-pad left).
-struct PadButton {
-    const char* name;
-    WORD bit;                    // XInput button bit
-    uint32_t game_controls[3];   // the game's own action for it: GAME_MENU_*, SCRIPT_PAD_*, FRONTEND_* (VISE's ui kit)
-};
-// Xbox and PlayStation names for each button (bits in XInput's layout). Only the d-pad has game actions to fall back
-// on for a pad that neither SDL3 nor XInput sees.
-constexpr PadButton kPadButtons[] = {
-    {"DPadUp", 0x0001, {0x911CB09E, 0x0DC15ADD, 0x6319DB71}},
-    {"DPadDown", 0x0002, {0x4403F97F, 0xB1DA5574, 0x05CA7C52}},
-    {"DPadLeft", 0x0004, {0xAD7FCC5B, 0x1AF81D9E, 0xA65EBAB4}},
-    {"DPadRight", 0x0008, {0x65F9EC5B, 0x82A9B758, 0xDEB34313}},
-    {"Start", 0x0010, {}}, {"Options", 0x0010, {}},
-    {"Back", 0x0020, {}}, {"View", 0x0020, {}}, {"Share", 0x0020, {}}, {"Create", 0x0020, {}},
-    {"LS", 0x0040, {}}, {"L3", 0x0040, {}},
-    {"RS", 0x0080, {}}, {"R3", 0x0080, {}},
-    {"LB", 0x0100, {}}, {"L1", 0x0100, {}},
-    {"RB", 0x0200, {}}, {"R1", 0x0200, {}},
-    {"A", 0x1000, {}}, {"Cross", 0x1000, {}},
-    {"B", 0x2000, {}}, {"Circle", 0x2000, {}},
-    {"X", 0x4000, {}}, {"Square", 0x4000, {}},
-    {"Y", 0x8000, {}}, {"Triangle", 0x8000, {}},
-};
-constexpr WORD kPadShoulders = 0x0300; // LB, RB
-const PadButton* g_pad_button = nullptr; // [Keys] ProneController; nullptr = off
-bool g_pad_was_down = false;
-
-// [Keys] ProneController: a button name (Xbox or PlayStation) or an XInput button code like 0x1000 (one bit of
-// XINPUT_GAMEPAD's wButtons).
-const PadButton* pad_button_from_setting(const char* text)
-{
-    for (const PadButton& b : kPadButtons)
-        if (_stricmp(text, b.name) == 0)
-            return &b;
-    char* end = nullptr;
-    const unsigned long code = std::strtoul(text, &end, 0);
-    if (end == text || *end)
-        return nullptr;
-    for (const PadButton& b : kPadButtons)
-        if (b.bit == code)
-            return &b;
-    return nullptr;
-}
-
-// Windows' gamepad key codes (0xC3-0xDA) are not keys: with a pad connected one of them can read as held all the time.
-bool is_keyboard_key(int vk)
-{
-    return vk != VK_LBUTTON && vk != VK_RBUTTON && vk != VK_MBUTTON && (vk < 0xC3 || vk > 0xDA);
-}
-
-bool key_held()
-{
-    for (int k = 1; k < 256; ++k)
-        if (g_key_age[k] != 255 && is_keyboard_key(k))
-            return true;
-    return false;
-}
-
-// True on the tick the prone button goes down. There is no window check: the game reads the pad even when its window
-// is not in front. Pads are read through read_pad; if it finds none, the d-pad is read through the game's own d-pad
-// actions, but not while a key is held, since the keyboard may be mapped to the same actions.
-bool pad_prone_pressed()
-{
-    if (!g_pad_button) {
-        g_pad_was_down = false;
-        return false;
-    }
-    bool down = false, shoulder = false, any_pad = false;
-    for (int pad = 0; pad < 4; ++pad) {
-        XState x{};
-        if (!read_pad(pad, x))
-            continue;
-        any_pad = true;
-        down |= (x.buttons & g_pad_button->bit) != 0;
-        shoulder |= (x.buttons & kPadShoulders & ~g_pad_button->bit) != 0; // LB / RB as the button itself is fine
-    }
-    if (!any_pad && !key_held()) {
-        static bool said[3] = {};
-        for (int i = 0; i < 3; ++i)
-            if (g_pad_button->game_controls[i] && control(kIsControlPressed, g_pad_button->game_controls[i])) {
-                down = true;
-                if (!std::exchange(said[i], true))
-                    log_event("controller: %s read through the game's action family %d (said once)",
-                              g_pad_button->name, i);
-            }
-    }
-    const bool pressed = down && !g_pad_was_down && !shoulder;
-    g_pad_was_down = down;
-    return pressed;
 }
 
 bool ped_flag2(uint64_t native, uint64_t a, uint64_t b)
@@ -1834,7 +2036,7 @@ void step_prone_fire_aims(uint64_t a, uint64_t b)
         return;
     }
     if (!was_on)
-        log_event("fire aims: fire without aim in prone, aiming for him");
+        log_event("fire aims: fire without aim in prone, aiming for the player");
     was_on = true;
     press_control_next_frame(kInputAim);
     // a short press that ended while the aim came up: a real press (70 ms) every 160 ms until the shot goes, on the
@@ -1957,7 +2159,7 @@ void go_prone(uint64_t a, uint64_t b, bool ducking)
 
 constexpr float kUpBlend = 0.0f; // any blend-in lets the target pose show for a frame first
 
-// Crouch and the prone key get up into a crouch, jump onto the feet. The clip follows how he moves, so a crawl comes
+// Crouch gets up into a crouch, jump onto the feet. The clip follows how he moves, so a crawl comes
 // up into a walk without stopping.
 constexpr uint64_t kIsPedRunning = 0xE890D75D3AD79003ull;   // ped(2) -> bool
 constexpr uint64_t kIsPedSprinting = 0xD3F03E97A81BA832ull; // ped(2) -> bool
@@ -1996,39 +2198,17 @@ uint32_t player_stance(uint64_t a, uint64_t b)
     return obj ? live_stance(obj) : 0;
 }
 
-bool is_aiming(uint64_t a, uint64_t b)
-{
-    const uint32_t state = weapon_state(aim_request(player_motion_object(a, b)));
-    return control(kIsControlPressed, kInputAim) || state == 0xB01E2F36 || state == 0x1F007C10; // aim, ADS
-}
-
-// The radio sits on the d-pad too (a double tap, on foot with headphones on), so it is switched off while prone and
-// while getting down or up. Hashes from VISE's ui kit.
-constexpr uint32_t kRadioInputs[] = {0x22E0F7E7, 0x9785CE13};
-
-void step_block_radio()
-{
-    if (!g_pad_button || (!g_prone && !g_job.on))
-        return;
-    for (uint32_t input : kRadioInputs)
-        disable_control(input);
-}
-
 void step_controls()
 {
     uint64_t a = 0, b = 0;
-    if (!player_ped(a, b))
+    if (!player_ped(a, b)) {
+        if (g_rest_prompt)
+            g_rest_prompt->allow = 0;
         return;
+    }
     const uint32_t stance_before = g_prev_stance;
     g_prev_stance = player_stance(a, b);
     age_raw_inputs();
-    step_block_radio();
-    if (pad_prone_pressed()) {
-        if (is_aiming(a, b))
-            log_event("controller: prone button while aiming, left to the game (shoulder swap)");
-        else
-            g_prone_key = true;
-    }
     const bool duck_down = control(kIsControlPressed, kInputDuck);
     const bool game_tap = duck_down && !g_duck_was_down; // our own edge, in case JUST_PRESSED does not fire
     g_duck_was_down = duck_down;
@@ -2039,6 +2219,12 @@ void step_controls()
     const bool raw_tap = raw_down && !g_raw_was_down;
     g_raw_was_down = raw_down;
     const bool tap = game_tap || (g_prone && raw_tap);
+    if (g_rest_prompt)
+        g_rest_prompt->allow = !g_prone && !g_job.on && can_go_prone(a, b);
+    if (crouch_hold_completed() && !g_prone && !g_job.on && can_go_prone(a, b)) {
+        log_event("controls: crouch held, going prone");
+        go_prone(a, b, stance_before == 1);
+    }
     if (g_prone && !g_job.on) {
         // our get-up inputs first; only then is a stance change taken as the engine ending prone (ragdoll, fall, water)
         if (control(kIsControlJustPressed, kInputJump)) {
@@ -2054,19 +2240,12 @@ void step_controls()
             log_event("controls: the game ended prone (ragdoll, fall, water, vehicle or its own stance change)");
         }
     }
-    if (g_prone_key) {
-        g_prone_key = false;
-        if (g_job.on)
-            return;
-        if (g_prone)
-            come_up(a, b, false);
-        else if (can_go_prone(a, b))
-            go_prone(a, b, stance_before == 1);
-    }
 }
 
 void VISE_CALL on_tick(void*, double)
 {
+    if (!g_build_ok)
+        return;
     try {
         const bool in_front = game_in_front();
         for (auto& k : g_keys) {
@@ -2081,7 +2260,7 @@ void VISE_CALL on_tick(void*, double)
             taken_over = true;
             if (!g_prone && player_stance(a, b) == 2) {
                 g_prone = true;
-                log_event("load: he already lies prone, carrying on from there");
+                log_event("load: the player already lies prone, carrying on from there");
             }
         }
         step_controls();
@@ -2160,26 +2339,22 @@ constexpr char kDefaultSettings[] = R"(; =======================================
 ; Prone Restored
 ; Configuration
 ; =============================================================================
-; Plugin version: 0.1.0
+; Plugin version: 0.1.3
 ; Game build: 1.0.2.1
 ;
 ; Changes take effect after restarting the game.
 ; Key names and more details are in the README.
 ; =============================================================================
 
-[Keys]
+[Controls]
 
-; Key that goes prone, and gets up again into a crouch.
-; While prone, crouch also gets up into a crouch and jump gets up onto your feet.
-; Setting type: Key or Keyboard Code https://learn.microsoft.com/en-us/windows/win32/inputdev/virtual-key-codes
-; Default value: Z
-Prone = Z
-
-; Controller button that goes prone and gets up again. It does nothing while aiming, so D-Pad Left stays the game's shoulder swap.
-; Setting type: Xbox or PlayStation button name (A, Cross, DPadLeft, L3, ...) or XInput button code https://learn.microsoft.com/en-us/windows/win32/api/xinput/ns-xinput-xinput_gamepad, or empty for off
-; A button the game already uses still does its own thing too, so pick one the game doesn't use on foot.
-; Default value: empty
-ProneController =
+; Holding crouch goes prone. Tapping it still crouches.
+; While prone, Crouch, and Jump get you up. Pressing Crouch makes you crouch, Jump gets you up standing.
+; The game's own Rest (hold crouch while standing still) is not available while this is on. The Rest function will be brought back in future updates.
+; With 0 the mod does nothing: holding crouch rests as in the game, and there is no prone.
+; Setting type: Boolean (0 or 1)
+; Default value: 1
+HoldCrouch = 1
 
 
 [Experimental]
@@ -2327,15 +2502,10 @@ void load_settings()
 {
     const std::string path = plugin_folder() + "ProneRestored.ini";
     bring_settings_file_up_to_date(path);
-    char v[64]{};
-    GetPrivateProfileStringA("Keys", "Prone", "Z", v, sizeof v, path.c_str());
-    g_keys[0].vk = key_from_name(v);
     char w[64]{};
     GetPrivateProfileStringA("Experimental", "HandgunStyle", "", w, sizeof w, path.c_str());
-    g_keys[1].vk = key_from_name(w);
-    char c[32]{};
-    GetPrivateProfileStringA("Keys", "ProneController", "", c, sizeof c, path.c_str());
-    g_pad_button = pad_button_from_setting(c);
+    g_keys[0].vk = key_from_name(w);
+    g_hold_crouch = GetPrivateProfileIntA("Controls", "HoldCrouch", 1, path.c_str()) != 0;
     g_detailed_log = GetPrivateProfileIntA("Debug", "Detailed", 0, path.c_str()) != 0;
     const std::pair<const char*, float*> speeds[] = {{"GetDownStillSpeed", &g_speeds.down_still},
         {"GetDownWalkingSpeed", &g_speeds.down_walking}, {"GetDownRunningSpeed", &g_speeds.down_running},
@@ -2351,9 +2521,8 @@ void load_settings()
         g_speeds.up_running);
     log("settings: detailed log %s, walking get-down above %.2f m/s, running get-down above %.2f m/s, shot delay %lu ms",
         g_detailed_log ? "on" : "off", g_moving_speed, g_fast_speed, g_shot_delay_ms);
-    log("settings: prone key %s (%s), handgun style key %s (%s)", v, g_keys[0].vk ? "ok" : "NONE, prone is off",
-        w[0] ? w : "none", g_keys[1].vk ? "on" : "off, chest-down");
-    log("settings: controller prone button %s", g_pad_button ? g_pad_button->name : c[0] ? "unknown name, off" : "off");
+    log("settings: hold crouch to go prone %s, handgun style key %s (%s)", g_hold_crouch ? "on" : "OFF, prone is off",
+        w[0] ? w : "none", g_keys[0].vk ? "on" : "off, chest-down");
 }
 
 } // namespace
@@ -2364,16 +2533,26 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         const vise::Host api(host);
         if (const auto s = api.check(); s != VISE_OK)
             return s;
-        if (const auto s = vise::fill_info(info, "Prone Restored", "0.1.0", "ItsReaperGirl"); s != VISE_OK)
+        if (const auto s = vise::fill_info(info, "Prone Restored", "0.1.3", "ItsReaperGirl"); s != VISE_OK)
             return s;
         g_host = api;
         g_log = _fsopen((plugin_folder() + "ProneRestored.log").c_str(), "w", _SH_DENYNO); // readable while the game runs, and by the next copy under hot reload
         if (const auto s = api.register_tick(&on_tick, nullptr, &g_tick); s != VISE_OK)
             return s;
         find_game(api);
+        g_build_ok = game_is_expected_build();
+        if (!g_build_ok) {
+            log("Prone Restored 0.1.3: this is not game build 1.0.2.1 (or the game was not found). The mod is switched "
+                "off and changes nothing. Look for a newer version of Prone Restored.");
+            return VISE_OK;
+        }
         hook_set_stance();
-        log("Prone Restored 0.1.0 loaded");
+        log("Prone Restored 0.1.3 loaded");
         load_settings();
+        if (g_hold_crouch)
+            hook_rest_prompt();
+        else
+            log("hold crouch: off in the ini. Holding crouch rests as in the game, and there is no prone");
         return VISE_OK;
     } catch (...) {
         return VISE_ERR_INTERNAL;
@@ -2390,6 +2569,7 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
     unhook_tree_probe();
     unhook_prone_aim_refusal();
     unhook_set_stance();
+    unhook_rest_prompt();
     if (g_log)
         std::fclose(g_log);
 }
